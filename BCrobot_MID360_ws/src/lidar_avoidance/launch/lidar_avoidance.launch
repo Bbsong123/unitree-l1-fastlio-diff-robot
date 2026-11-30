@@ -1,0 +1,4 @@
+<launch>
+  <node pkg="lidar_avoidance" type="occupancy_grid_node.py" name="lidar_avoidance" output="screen"/>
+  <node pkg="lidar_avoidance" type="navigation_node.py" name="navigation" output="screen"/>
+</launch>

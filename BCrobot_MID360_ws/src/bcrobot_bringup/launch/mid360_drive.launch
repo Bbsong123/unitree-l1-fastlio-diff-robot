@@ -1,0 +1,38 @@
+<launch>
+  <!-- 留空时使用 chassis.launch 的默认设备；显式传入时覆盖。 -->
+  <arg name="port" default=""/>
+  <arg name="rviz" default="false"/>
+  <arg name="lio_output" default="screen"/>
+  <arg name="start_lidar" default="true"/>
+  <arg name="lidar_log_window" default="true"/>
+  <arg name="start_lio" default="true"/>
+  <arg name="start_chassis" default="true"/>
+  <!-- 实机默认启动路径跟踪；键盘许可仅在测试模式启用。 -->
+  <arg name="start_tracker" default="true"/>
+  <arg name="keyboard_test" default="false"/>
+  <arg name="lidar_config" default="$(find livox_ros_driver2)/config/MID360_config.json"/>
+  <arg name="mount" default="$(find bcrobot_bringup)/config/sensor_mount.yaml"/>
+
+  <!-- 官方 ROS1 驱动输出 /livox/lidar (CustomMsg) 和 /livox/imu (Imu)。 -->
+  <include if="$(arg start_lidar)" file="$(find livox_ros_driver2)/launch_ROS1/msg_MID360.launch">
+    <arg name="user_config_path" value="$(arg lidar_config)"/>
+    <arg if="$(arg lidar_log_window)" name="driver_prefix"
+         value="bash '$(find bcrobot_bringup)/scripts/lidar_log_terminal.sh'"/>
+  </include>
+  <include if="$(arg start_lio)" file="$(find fast_lio)/launch/mapping_mid360.launch">
+    <arg name="rviz" value="$(arg rviz)"/>
+    <arg name="output" value="$(arg lio_output)"/>
+  </include>
+  <include if="$(arg start_chassis)" file="$(find bcrobot_bringup)/launch/chassis.launch">
+    <arg if="$(eval arg('port') != '')" name="port" value="$(arg port)"/>
+  </include>
+  <!-- 安装矩阵和帧名共用一份参数，供静态广播和地图节点读取。 -->
+  <rosparam command="load" ns="/bcrobot_mount" file="$(arg mount)"/>
+  <node pkg="bcrobot_bringup" type="mount_tf.py" name="mid360_mount_tf" output="screen" required="true"/>
+  <!-- 占用地图需要 FAST-LIO 点云和底盘安装 TF，随本次 FAST-LIO 启动。 -->
+  <include if="$(arg start_lio)" file="$(find lidar_avoidance)/launch/lidar_avoidance.launch"/>
+  <include file="$(find base_controller)/launch/base_controller.launch">
+    <arg name="start_tracker" value="$(arg start_tracker)"/>
+    <arg name="keyboard_test" value="$(arg keyboard_test)"/>
+  </include>
+</launch>

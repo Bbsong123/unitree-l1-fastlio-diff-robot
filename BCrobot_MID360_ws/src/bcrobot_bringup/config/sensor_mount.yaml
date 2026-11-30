@@ -1,0 +1,23 @@
+# FAST-LIO 发布 world → body。bringup 从 body 往下挂底盘和相机。
+frames:
+  world: camera_init
+  body: body
+  base: base_footprint       # 底盘 X 前、Y 左、Z 上。
+  camera: l515_link          # L515 根帧，驱动继续发布到 l515_color_frame 的内部 TF。
+
+# 齐次矩阵直接写 TF 子帧在父帧中的位姿：p_parent = T_parent_child * p_child。
+# 左上 3×3 是旋转矩阵，最后一列前三项是平移（米）。零平移、零旋转用单位矩阵占位。
+# body 是 FAST-LIO 的 MID360 IMU 机体系。此处填底盘原点及轴在 body 中的安装关系。
+body_to_base:
+  - [1.0, 0.0, 0.0, 0.0]
+  - [0.0, 1.0, 0.0, 0.0]
+  - [0.0, 0.0, 1.0, 0.0]
+  - [0.0, 0.0, 0.0, 1.0]
+
+# 假设 L515 水平朝前，根帧与底盘均为 X 前、Y 左、Z 上。安装平移暂为 0 m。
+# 相机根帧与彩色帧之间的内部旋转和平移由驱动提供。
+base_to_camera:
+  - [1.0, 0.0, 0.0, 0.0]
+  - [0.0, 1.0, 0.0, 0.0]
+  - [0.0, 0.0, 1.0, 0.0]
+  - [0.0, 0.0, 0.0, 1.0]

@@ -1,0 +1,8 @@
+<launch>
+  <arg name="keyboard_test" default="false"/>
+  <!-- 单独启动跟踪器，底盘速度转发由 bringup 负责。 -->
+  <node pkg="base_controller" type="path_tracker.py" name="path_tracker" output="screen">
+    <rosparam command="load" file="$(find base_controller)/config/path_tracker.yaml"/>
+    <param name="keyboard_test" value="$(arg keyboard_test)"/>
+  </node>
+</launch>
