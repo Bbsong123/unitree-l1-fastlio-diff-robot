@@ -68,11 +68,22 @@ class NavigationNode:
     def on_goal(self, message):
         """message 来自 goal_topic，类型为 PointStamped，point 的 XYZ 为 header.frame_id 中的米制坐标。
 
-        按 header.stamp（采集时刻）换到地图使用的世界帧，将米制 XYZ 和原时戳存入
-        self.goal，持续保留至下一有效目标覆盖。零时戳按 TF 约定取最新可用变换。
+        默认构造的空 PointStamped 表示显式撤销，清除目标并立即发布空的世界系 Path。
+        正常目标按采集时刻换到世界帧，缓存米制 XYZ 和原时戳，直到新目标或撤销到来；
+        零时戳按 TF 约定取最新变换。
         锁外最多等 goal_tf_wait 秒；输入无效、超时缺 TF 或结果非有限时保留原目标。返回 None。
         """
         point = message.point
+        if (not message.header.frame_id and message.header.stamp.is_zero()
+                and point.x == point.y == point.z == 0.0):
+            with self.lock:
+                self.goal = None
+                # 与规划发布共用锁，阻止正在计算的旧目标重新发出路径。
+                path = RosPath()
+                path.header.frame_id = self.world_frame
+                path.header.stamp = rospy.Time.now()
+                self.path_pub.publish(path)
+            return
         if not message.header.frame_id or not all(map(math.isfinite, (point.x, point.y, point.z))):
             return
         goal = message

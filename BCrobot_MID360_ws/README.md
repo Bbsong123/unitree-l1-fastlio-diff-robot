@@ -85,13 +85,13 @@ bringup 默认启动速度转发和路径跟踪，收到有效路径即可平移
 跟踪器按底盘系单位方向（`x/distance`、`y/distance`）生成平移请求，朝向超出容差时输出偏航角误差 `yaw`；
 平面合速度与角速度的上限统一在 `src/base_controller/config/base_controller.yaml` 中设置，`base_controller_node` 限幅后向底盘发布 `/cmd_vel`。
 
-两个测试脚本位于 `src/bcrobot_bringup/test_controler/`，分别手动启动。需要 F/空格控制平移时，整车启动传 `keyboard_test:=true`，
+两个测试脚本位于 `src/bcrobot_bringup/test_controler/`。需要 F/空格控制平移时，整车启动传 `keyboard_test:=true`，
 再在交互终端运行 `rosrun bcrobot_bringup terminal_keys.py`。此模式初始只转向，
 F 允许平移，空格立即发零并退回只转向。远程操作使用 `ssh -t nuc`。
 
-用 RViz 代替视觉目标时，单独运行 `rosrun bcrobot_bringup rviz_goal_relay.py`。
-每次点击 **2D Nav Goal** 将 `/move_base_simple/goal` 的位置转发到 `/person/position`，
-原坐标系和时戳随消息转发。测试时使用一个目标源，避免相机目标覆盖点击目标。
+整车 launch 随导航默认启动 `rviz_goal_relay`。每次点击 RViz **2D Nav Goal**，位置、坐标系和时戳通过
+`/person/position` 发给导航。用 `rosnode kill /rviz_goal_relay` 正常关闭时，脚本在同一话题发空目标，导航立即撤销并发空路径。
+RViz 测试和视觉目标分开运行。视觉目标短暂断流时继续追踪最近目标。无需 RViz 联调时可注释掉 `mid360_drive.launch` 中标记的测试节点。
 
 手动驾驶时退出路径跟踪，另开一个交互式终端运行键盘节点。W/S 前后、A/D 左右、Q/E 旋转，
 空格或 0.5 s 无新按键停车，Ctrl+C 退出。键盘发送单位方向请求，实际输出由 `base_controller_node` 按上限限幅。远程交互可用 `ssh -t nuc`。

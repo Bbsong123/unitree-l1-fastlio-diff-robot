@@ -31,6 +31,9 @@
   <node pkg="bcrobot_bringup" type="mount_tf.py" name="mid360_mount_tf" output="screen" required="true"/>
   <!-- 占用地图需要 FAST-LIO 点云和底盘安装 TF，随本次 FAST-LIO 启动。 -->
   <include if="$(arg start_lio)" file="$(find lidar_avoidance)/launch/lidar_avoidance.launch"/>
+  <!-- RViz 定点联调：转发 2D Nav Goal，正常关闭时撤销测试目标。无需联调时可注释此节点。 -->
+  <node if="$(arg start_lio)" pkg="bcrobot_bringup" type="rviz_goal_relay.py"
+        name="rviz_goal_relay" output="screen"/>
   <include file="$(find base_controller)/launch/base_controller.launch">
     <arg name="start_tracker" value="$(arg start_tracker)"/>
     <arg name="keyboard_test" value="$(arg keyboard_test)"/>
