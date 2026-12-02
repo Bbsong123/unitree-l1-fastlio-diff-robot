@@ -1,0 +1,3 @@
+<launch>
+  <node pkg="bcrobot_sim" type="show_model.py" name="gazebo_model_view" args="$(find bcrobot_sim)" output="screen" required="true"/>
+</launch>
