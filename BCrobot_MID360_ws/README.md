@@ -112,15 +112,15 @@ rosrun base_controller keyboard.py
 
 在 RViz 设置 Fixed Frame 为 `camera_init`，添加 Map 显示并选择 `/local_occupancy_grid`。
 
-### 直线规划与导航状态
+### A* 规划与导航状态
 
 在 `/navigation` 的节点日志里查看状态变化。地图或里程计缺失、过期时为
 `WAIT_FOR_DATA`；两者新鲜且尚无目标时为 `WAIT_FOR_GOAL`。导航通过 `goal_topic`
 （默认 `/person/position`）接收 `geometry_msgs/PointStamped`。目标按采集时戳换到地图世界帧（默认 `camera_init`）后缓存；
 该时刻的 TF 不可用时跳过本条目标。节点持续保留上一个有效目标，直到收到另一个有效目标。
 
-每 0.1 秒，输入就绪时用里程计时刻的底盘 TF 作为起点检查直线。窗口内畅通为
-`READY`，受阻或起点越窗为 `BLOCKED`。目标越窗时只画到边界；未知格允许通过。
+每 0.1 秒，输入就绪时用里程计时刻的底盘 TF 作为起点，搜索局部地图内的八邻域 A* 路径。
+未知格允许通过，斜向移动时检查格角两侧。找到路径为 `READY`，无解或起终点越窗为 `BLOCKED`。
 在 RViz 添加 Path，选择 `/local_planned_path` 观察结果。等待或受阻时路径清空。
 
 ## 替换范围

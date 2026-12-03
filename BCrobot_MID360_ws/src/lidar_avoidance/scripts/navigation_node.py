@@ -20,8 +20,8 @@ import yaml
 class NavigationState(Enum):
     WAIT_FOR_DATA = auto()  # 等待新鲜地图和里程计，优先于目标判断。
     WAIT_FOR_GOAL = auto()  # 两路数据已到，等待目标。
-    READY = auto()          # 当前窗口内的直线路径可通行。
-    BLOCKED = auto()        # 直线受阻或起点越窗，下个有效周期重新检查。
+    READY = auto()          # 当前窗口内找到可通行路径。
+    BLOCKED = auto()        # 无路、起点或目标越窗，下个有效周期重新搜索。
 
 
 class NavigationNode:
@@ -133,11 +133,10 @@ class NavigationNode:
                 transform = self.tf_buffer.lookup_transform(
                     self.world_frame, self.base_frame, odometry.header.stamp)
                 base = transform.transform.translation
-                #调用路径规划方法
                 points = plan_path(grid, (base.x, base.y), (goal.point.x, goal.point.y))
                 state = NavigationState.READY if points else NavigationState.BLOCKED
             except (tf2_ros.TransformException, ValueError) as error:
-                rospy.logwarn_throttle(2.0, '等待有效的直线规划输入：%s', str(error))
+                rospy.logwarn_throttle(2.0, '等待有效的 A* 规划输入：%s', str(error))
                 state = NavigationState.WAIT_FOR_DATA
 
         path = RosPath()

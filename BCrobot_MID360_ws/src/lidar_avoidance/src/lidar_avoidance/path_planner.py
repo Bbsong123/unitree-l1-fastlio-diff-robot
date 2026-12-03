@@ -1,62 +1,133 @@
-"""在世界系局部占用地图上检查直线路径。"""
+"""在世界系局部占用地图上搜索八邻域 A* 路径。"""
 
+import heapq
 import math
 
 import numpy as np
 
 
 def plan_path(grid, start_xy, goal_xy):
-    """从底盘中心沿直线检查到目标或窗口边界，返回地图帧下的路径点列表。
+    """将世界坐标换成局部格号，搜索后返回地图帧下的米制路径。
 
-    grid 为地图节点输出的 OccupancyGrid，原点为轴对齐窗口左下角，分辨率为米/格；
-    data[row * width + col] 中 100 表示障碍或膨胀区，未知格允许通过。
-    start_xy、goal_xy 分别来自底盘 TF 和目标缓存，均为世界帧 (x, y) 米制二元组。
-    畅通时返回 [起点, 终点]，窗外目标截到边界；重合时只返回起点。起点越窗或
-    路径受阻返回 []，地图格式错误或坐标无效抛出 ValueError。无 ROS 发布或原地修改。
+    grid 为地图节点发布的轴对齐 OccupancyGrid，原点是窗口左下角的米制坐标，
+    data 按 row * width + col 排列，100 是障碍或膨胀格，-1 是允许搜索的未知格。
+    start_xy 来自底盘 TF，goal_xy 来自导航目标缓存，均为地图帧下的 (x, y) 米制二元组。
+    返回按行驶顺序排列的 (x, y) 列表，保留实际起终点；起终点越窗、占据或无解返回 []。
+    地图格式或坐标无效时抛出 ValueError。只读输入，不发布 ROS 消息。
     """
     info = grid.info
     width, height = info.width, info.height
     origin, rotation = info.origin.position, info.origin.orientation
-    # 恢复地图配置的十进制分辨率，避免 ROS float32 的 0.1 将整格边界推入相邻格。
+    # 恢复 ROS float32 消息在默认配置下的十进制格宽，与建图的固定世界格线对齐。
     resolution = float(str(np.float32(info.resolution)))
     if (min(width, height) <= 0 or len(grid.data) != width * height or resolution <= 0
             or not all(map(math.isfinite, (origin.x, origin.y, resolution, *start_xy, *goal_xy)))
             or (rotation.x, rotation.y, rotation.z, abs(rotation.w)) != (0, 0, 0, 1)):
         raise ValueError('需要有效的轴对齐占用地图和有限的起终点坐标')
 
-    # 使用固定世界格线再扣除窗口偏移，与地图节点 floor(x / resolution) 一致。
-    offset = tuple(round(v / resolution) for v in (origin.x, origin.y))
-    anchor = tuple(v - i * resolution for v, i in zip((origin.x, origin.y), offset))
-    sx, sy = ((v - a) / resolution - i for v, a, i in zip(start_xy, anchor, offset))
-    ex, ey = ((v - a) / resolution - i for v, a, i in zip(goal_xy, anchor, offset))
-    col, row, end_col, end_row = map(math.floor, (sx, sy, ex, ey))
-    if not (0 <= col < width and 0 <= row < height):
+    # 先按建图节点的世界格线向下取整，再减去窗口的整数偏移。
+    origin_col, origin_row = (round(value / resolution) for value in (origin.x, origin.y))
+    anchor_x = origin.x - origin_col * resolution
+    anchor_y = origin.y - origin_row * resolution
+    start_cell = (math.floor((start_xy[0] - anchor_x) / resolution) - origin_col,
+                  math.floor((start_xy[1] - anchor_y) / resolution) - origin_row)
+    goal_cell = (math.floor((goal_xy[0] - anchor_x) / resolution) - origin_col,
+                 math.floor((goal_xy[1] - anchor_y) / resolution) - origin_row)
+    cells = np.asarray(grid.data).reshape(height, width)
+    cell_path = AStar(cells).search(start_cell, goal_cell)
+    if not cell_path:
         return []
+    if len(cell_path) == 1:
+        return [start_xy] if start_xy == goal_xy else [start_xy, goal_xy]
 
-    dx, dy = ex - sx, ey - sy
-    step_x = 1 if dx > 0 else -1
-    step_y = 1 if dy > 0 else -1
-    while 0 <= col < width and 0 <= row < height:
-        if grid.data[row * width + col] == 100:
+    # 路径中间取格心，首尾保留底盘和目标的实际米制位置。
+    path = [(origin.x + (col + 0.5) * resolution, origin.y + (row + 0.5) * resolution)
+            for col, row in cell_path]
+    path[0], path[-1] = start_xy, goal_xy
+    return path
+
+
+class AStar:
+    def __init__(self, grid):
+        """grid 是 plan_path 从占用消息恢复的二维数组，形状为 (行数, 列数)。
+
+        保存地图引用与八个 (列偏移, 行偏移, 步长) 方向，步长以格宽为单位。
+        返回 None，不修改地图；调用方保证数组形状有效。
+        """
+        self.grid = grid
+        self.height, self.width = grid.shape
+        diagonal_cost = math.sqrt(2)
+        self.directions = [
+            (-1, 0, 1), (1, 0, 1), (0, -1, 1), (0, 1, 1),
+            (-1, -1, diagonal_cost), (-1, 1, diagonal_cost),
+            (1, -1, diagonal_cost), (1, 1, diagonal_cost),
+        ]
+
+    def is_valid(self, x, y):
+        """检查搜索中的整数列号 x、行号 y，返回该局部格是否可走。只读地图。"""
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            return False
+        return bool(self.grid[y, x] < 100)
+
+    def get_neighbors(self, cell):
+        """cell 是当前搜索到的可通行格，为整数 (列, 行) 二元组。
+
+        返回 [((邻居列, 邻居行), 步长)]，步长以格宽为单位。无邻居返回 []，只读地图。
+        """
+        x, y = cell
+        neighbors = []
+        for dx, dy, cost in self.directions:
+            nx, ny = x + dx, y + dy
+            if not self.is_valid(nx, ny):
+                continue
+            # 斜走经过格角时，两侧的正交邻格也必须可走。
+            if dx and dy and (not self.is_valid(nx, y) or not self.is_valid(x, ny)):
+                continue
+            neighbors.append(((nx, ny), cost))
+        return neighbors
+
+    def heuristic(self, cell, goal):
+        """cell 和 goal 为当前候选格和目标格，均为局部地图整数 (列, 行)。
+
+        返回无障碍八方向距离（格宽），供搜索堆计算优先级。无副作用。
+        """
+        x, y = cell
+        gx, gy = goal
+        dx = abs(gx - x)
+        dy = abs(gy - y)
+        diagonal_steps = min(dx, dy)
+        straight_steps = max(dx, dy) - diagonal_steps
+        return diagonal_steps * math.sqrt(2) + straight_steps
+
+    def search(self, start, goal):
+        """start、goal 为 plan_path 换算出的起终点整数 (列, 行) 格号。
+
+        返回含两端的最短格路径，供 plan_path 转回米制；越窗、占据或无解返回 []。
+        每次调用独立维护候选、代价和父格，不修改地图。
+        """
+        if not self.is_valid(*start) or not self.is_valid(*goal):
             return []
-        if (col, row) == (end_col, end_row):
-            return [start_xy] if start_xy == goal_xy else [start_xy, goal_xy]
-
-        # 取下一条格线的交点比例；同时穿过格角时连两侧相邻格也要检查。
-        tx = (col + (step_x > 0) - sx) / dx if col != end_col else math.inf
-        ty = (row + (step_y > 0) - sy) / dy if row != end_row else math.inf
-        if math.isclose(tx, ty, rel_tol=1e-12):
-            for x, y in ((col + step_x, row), (col, row + step_y)):
-                if 0 <= x < width and 0 <= y < height and grid.data[y * width + x] == 100:
-                    return []
-            col += step_x
-            row += step_y
-        elif tx < ty:
-            col += step_x
-        else:
-            row += step_y
-
-    # 第一次跨出窗口的位置就是已检查线段的末端，原任务目标仍由节点持有。
-    t = min(tx, ty)
-    edge = tuple(a + t * (b - a) for a, b in zip(start_xy, goal_xy))
-    return [start_xy] if edge == start_xy else [start_xy, edge]
+        open_list = [(self.heuristic(start, goal), 0, start)]
+        g_score = {start: 0}
+        came_from = {}
+        while open_list:
+            _, current_g, current_cell = heapq.heappop(open_list)
+            # 找到更短走法后，旧条目仍在堆里，弹出时跳过。
+            if current_g > g_score[current_cell]:
+                continue
+            if current_cell == goal:
+                path = []
+                while current_cell in came_from:
+                    path.append(current_cell)
+                    current_cell = came_from[current_cell]
+                path.append(start)
+                path.reverse()
+                return path
+            for neighbor, cost in self.get_neighbors(current_cell):
+                new_g = current_g + cost
+                if neighbor not in g_score or new_g < g_score[neighbor]:
+                    g_score[neighbor] = new_g
+                    came_from[neighbor] = current_cell
+                    f_score = new_g + self.heuristic(neighbor, goal)
+                    heapq.heappush(open_list, (f_score, new_g, neighbor))
+        return []
