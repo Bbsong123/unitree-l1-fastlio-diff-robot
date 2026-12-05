@@ -8,6 +8,7 @@ from nav_msgs.msg import OccupancyGrid
 import numpy as np
 import rospkg
 import rospy
+from scipy.ndimage import distance_transform_edt
 from sensor_msgs import point_cloud2
 from sensor_msgs.msg import PointCloud2
 from tf.transformations import quaternion_matrix
@@ -21,7 +22,7 @@ class OccupancyGridNode:
 
         话题和帧名为字符串，尺寸、分辨率、高度上下限及膨胀半径均以米为单位，
         每格点数阈值为正整数，单帧 TF 等待上限为非负秒数。初始化 TF 监听、ROS 订阅
-        和输出话题。返回 None，阈值或等待上限无效时抛出 ValueError。
+        和输出话题。首帧成功建图前 distance_map 为 None。返回 None，参数无效时抛出 ValueError。
         """
         # YAML 提供默认输入，已有的 ~point_cloud_topic 仍可用于临时改话题。
         topic = rospy.get_param('~point_cloud_topic', config['point_cloud_topic'])
@@ -50,6 +51,7 @@ class OccupancyGridNode:
         # 尺寸以格数表示，地图左下角在每帧根据底盘位置重新确定。
         self.width = math.ceil(size_x / self.resolution)
         self.height = math.ceil(size_y / self.resolution)
+        self.distance_map = None
         # 膨胀模板只算一次，每个偏移的格心距离不得超过配置的半径（米）。
         margin = math.ceil(radius / self.resolution)
         self.inflation_offsets = [
@@ -139,18 +141,38 @@ class OccupancyGridNode:
         inside = ((0 <= columns) & (columns < self.width) & (0 <= rows) & (rows < self.height))
         return columns[inside], rows[inside]
 
+    def compute_distance_map(self, columns, rows):
+        """计算窗口内每格中心到最近原始障碍格中心的欧氏距离。
+
+        columns 和 rows 是点数筛选后等长的一维整数数组，分别为当前地图窗口内的列、行索引，
+        从左下格起计数，单位为格。返回形状 (height, width)、按 [行, 列] 排列的 float32
+        NumPy 数组，单位为米，供 mark_occupied 保存。无障碍时全为 np.inf。
+        不修改输入或节点状态，不发布消息。
+        """
+        occupied_mask = np.zeros((self.height, self.width), dtype=bool)
+        occupied_mask[rows, columns] = True
+        if columns.size == 0:
+            return np.full(occupied_mask.shape, np.inf, dtype=np.float32)
+
+        # EDT 查找最近的零值格，因此取反后将原始障碍格作为距离起点。
+        return distance_transform_edt(~occupied_mask, sampling=self.resolution).astype(np.float32)
+
     def mark_occupied(self, cells, origin):
         """统计单帧落点，输出带膨胀的窗口占用矩阵。
 
-        cells 为形状 (N, 2) 的整数数组，每行是一个合格点的 (列, 行) 格号，
-        origin 为窗口左下角的固定地图格号。返回形状 (height, width) 的 int8 数组，
-        100 表示达到点数阈值的障碍格及其膨胀格，-1 表示未知。
+        cells 是 project_cloud 返回的 (N, 2) 整数数组，每行是一个合格点在固定地图中的
+        (列, 行) 格号，允许 N 为 0。origin 是同一方法返回的长度为 2 的整数数组，表示
+        窗口左下角的固定地图 (列, 行) 格号。返回形状 (height, width)、按 [行, 列]
+        排列的 int8 数组供 make_grid 使用，100 表示障碍及膨胀格，-1 表示未知。
+        同步更新 self.distance_map，保存膨胀前的米制距离，无障碍时全为 np.inf。
+        不修改输入，不发布消息。
         """
         columns, rows = self.window_indices(cells, origin)
         # 按行优先格号统计当前这一帧的点数，达到阈值的格子才作为障碍进行膨胀。
         counts = np.bincount(rows * self.width + columns, minlength=self.height * self.width)
         rows, columns = np.divmod(np.flatnonzero(counts >= self.min_points_per_cell), self.width)
         occupied_cells = np.column_stack((columns, rows)) + origin
+        self.distance_map = self.compute_distance_map(columns, rows)
 
         # 每帧独立生成地图，障碍及其膨胀区为 100，其余为未知 -1。
         data = np.full((self.height, self.width), -1, dtype=np.int8)
