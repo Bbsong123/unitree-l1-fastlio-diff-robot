@@ -105,12 +105,16 @@ rosrun base_controller keyboard.py
 `roslaunch bcrobot_bringup mid360_drive.launch` 默认随 FAST-LIO 启动局部占用地图节点和导航状态节点。
 如果点云和底盘安装 TF 已由其他入口提供，也可单独运行 `roslaunch lidar_avoidance lidar_avoidance.launch`。
 默认订阅 `/cloud_registered`，以点云时刻的 `base_footprint` 判断离地高度，每帧独立投影到 `camera_init`。
-栅格达到 `min_points_per_cell`（默认 3 点）后才标占据，随后应用膨胀。
+窗口内的栅格只要落入一个通过高度筛选的点就标为原始障碍格，随后应用膨胀。
 `/local_occupancy_grid` 发布障碍 `100` 与未知 `-1`，窗口按整格随车移动。
-话题、高度、点数阈值、地图尺寸、分辨率和膨胀半径均在 `src/lidar_avoidance/config/lidar_avoidance.yaml` 中配置。
+`/local_planning_grid` 向导航发布 `lidar_avoidance/LocalPlanningGrid`，包含同帧 `occupancy` 和按行排列的 `float32[] distance_m`。
+两层共享时戳、坐标系、分辨率及原点。距离是到最近原始障碍格心的米制距离，无障碍时全为 `+Inf`。
+话题、高度、地图尺寸、分辨率和膨胀半径均在 `src/lidar_avoidance/config/lidar_avoidance.yaml` 中配置。
 高度上限须按实车最高点和过网余量调整。
 
 在 RViz 设置 Fixed Frame 为 `camera_init`，添加 Map 显示并选择 `/local_occupancy_grid`。
+距离场的 PointCloud2 调试发布当前已停用。启用该调试输出时，可在 RViz 添加 PointCloud2 显示，选择 `/local_distance_map`，将 Color Transformer 设为 `Intensity`，Channel Name 设为 `intensity`。
+Style 可选 `Flat Squares`，Size (m) 设为地图分辨率（默认 0.10 m）。关闭 Autocompute Intensity Bounds，并将 Min/Max Intensity 设为 0 和 3 m，可在帧间使用固定色标。
 
 ### A* 规划与导航状态
 
@@ -119,7 +123,7 @@ rosrun base_controller keyboard.py
 （默认 `/person/position`）接收 `geometry_msgs/PointStamped`。目标按采集时戳换到地图世界帧（默认 `camera_init`）后缓存；
 该时刻的 TF 不可用时跳过本条目标。节点持续保留上一个有效目标，直到收到另一个有效目标。
 
-每 0.1 秒，输入就绪时用里程计时刻的底盘 TF 作为起点，搜索局部地图内的八邻域 A* 路径。
+导航缓存同帧占用图和二维距离场。每 0.1 秒，输入就绪时用里程计时刻的底盘 TF 作为起点，在占用层搜索八邻域 A* 路径。
 未知格允许通过，斜向移动时检查格角两侧。找到路径为 `READY`，无解或起终点越窗为 `BLOCKED`。
 在 RViz 添加 Path，选择 `/local_planned_path` 观察结果。等待或受阻时路径清空。
 

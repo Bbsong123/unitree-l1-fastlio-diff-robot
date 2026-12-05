@@ -13,6 +13,12 @@ map_tf_wait_s: 0.10
 # data 按行排列，100 表示障碍或膨胀区，-1 表示未知。
 occupancy_grid_topic: /local_occupancy_grid
 
+# 地图节点发给导航的 LocalPlanningGrid，包含同一帧占用图和行优先米制距离。
+planning_grid_topic: /local_planning_grid
+
+# 每个格心对应一个 PointCloud2 点，intensity 是到最近原始障碍格心的米制距离。
+distance_map_topic: /local_distance_map
+
 # 坐标系设置
 
 # 世界帧的独立启动默认值，用于栅格 XY、路径和定点输出。窗口按整格随车移动。
@@ -33,10 +39,7 @@ size_x: 10.0
 size_y: 10.0
 inflation_radius: 0.15  # 格心距在此半径内的一并标占据，0 表示只保留原障碍格。
 
-# 当前帧高度筛选后的点数达到此值，才将该格标为障碍。
-min_points_per_cell: 3
-
-# 导航节点订阅上述占用图，以及以下里程计和目标。
+# 导航节点订阅上述规划地图，以及以下里程计和目标。
 odometry_topic: /Odometry                 # FAST-LIO，Odometry，世界帧下的 IMU 位姿。
 goal_topic: /person/position              # 导航订阅的目标点，PointStamped，源帧 XYZ（米）。
 goal_tf_wait_s: 0.15                      # 目标先到时，最多等待覆盖其采集时刻的 TF（秒）。
