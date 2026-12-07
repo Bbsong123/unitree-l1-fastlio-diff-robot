@@ -6,7 +6,7 @@ import math
 import numpy as np
 
 
-def plan_path(grid, start_xy, goal_xy):
+def plan_path(planning_grid, start_xy, goal_xy):
     """将世界坐标换成局部格号，搜索后返回地图帧下的米制路径。
 
     grid 为地图节点发布的轴对齐 OccupancyGrid，原点是窗口左下角的米制坐标，
@@ -15,6 +15,7 @@ def plan_path(grid, start_xy, goal_xy):
     返回按行驶顺序排列的 (x, y) 列表，保留实际起终点；起终点越窗、占据或无解返回 []。
     地图格式或坐标无效时抛出 ValueError。只读输入，不发布 ROS 消息。
     """
+    grid, distance_array = planning_grid
     info = grid.info
     width, height = info.width, info.height
     origin, rotation = info.origin.position, info.origin.orientation
@@ -33,7 +34,9 @@ def plan_path(grid, start_xy, goal_xy):
                   math.floor((start_xy[1] - anchor_y) / resolution) - origin_row)
     goal_cell = (math.floor((goal_xy[0] - anchor_x) / resolution) - origin_col,
                  math.floor((goal_xy[1] - anchor_y) / resolution) - origin_row)
-    cells = np.asarray(grid.data).reshape(height, width)
+    occupancy_cells = np.asarray(grid.data).reshape(height, width)
+    distance_cells = np.asarray(distance_array).reshape(height, width)
+    cells = [occupancy_cells, distance_cells]
     cell_path = AStar(cells).search(start_cell, goal_cell)
     if not cell_path:
         return []
@@ -48,14 +51,14 @@ def plan_path(grid, start_xy, goal_xy):
 
 
 class AStar:
-    def __init__(self, grid):
+    def __init__(self, cells):
         """grid 是 plan_path 从占用消息恢复的二维数组，形状为 (行数, 列数)。
 
         保存地图引用与八个 (列偏移, 行偏移, 步长) 方向，步长以格宽为单位。
         返回 None，不修改地图；调用方保证数组形状有效。
         """
-        self.grid = grid
-        self.height, self.width = grid.shape
+        self.occupancy_grid, self.distance_grid = cells
+        self.height, self.width = self.occupancy_grid.shape
         diagonal_cost = math.sqrt(2)
         self.directions = [
             (-1, 0, 1), (1, 0, 1), (0, -1, 1), (0, 1, 1),
@@ -67,7 +70,7 @@ class AStar:
         """检查搜索中的整数列号 x、行号 y，返回该局部格是否可走。只读地图。"""
         if not (0 <= x < self.width and 0 <= y < self.height):
             return False
-        return bool(self.grid[y, x] < 100)
+        return bool(self.occupancy_grid[y, x] < 100)
 
     def get_neighbors(self, cell):
         """cell 是当前搜索到的可通行格，为整数 (列, 行) 二元组。
@@ -95,6 +98,8 @@ class AStar:
         gx, gy = goal
         dx = abs(gx - x)
         dy = abs(gy - y)
+
+
         diagonal_steps = min(dx, dy)
         straight_steps = max(dx, dy) - diagonal_steps
         return diagonal_steps * math.sqrt(2) + straight_steps
@@ -124,7 +129,10 @@ class AStar:
                 path.reverse()
                 return path
             for neighbor, cost in self.get_neighbors(current_cell):
-                new_g = current_g + cost
+                x, y = neighbor
+                distance = self.distance_grid[y][x]
+                distance_punish = np.clip((0.45-distance)/0.3, 0, 1) 
+                new_g = current_g + cost + cost*distance_punish
                 if neighbor not in g_score or new_g < g_score[neighbor]:
                     g_score[neighbor] = new_g
                     came_from[neighbor] = current_cell

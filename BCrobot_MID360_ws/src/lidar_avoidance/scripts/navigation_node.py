@@ -150,7 +150,7 @@ class NavigationNode:
                 transform = self.tf_buffer.lookup_transform(
                     self.world_frame, self.base_frame, odometry.header.stamp)
                 base = transform.transform.translation
-                points = plan_path(grid, (base.x, base.y), (goal.point.x, goal.point.y))
+                points = plan_path(planning_grid, (base.x, base.y), (goal.point.x, goal.point.y))
                 state = NavigationState.READY if points else NavigationState.BLOCKED
             except (tf2_ros.TransformException, ValueError) as error:
                 rospy.logwarn_throttle(2.0, '等待有效的 A* 规划输入：%s', str(error))
