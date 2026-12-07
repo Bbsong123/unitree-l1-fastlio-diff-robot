@@ -37,12 +37,16 @@ max_obstacle_height: 0.45
 resolution: 0.1
 size_x: 10.0
 size_y: 10.0
-inflation_radius: 0.15  # 格心距在此半径内的一并标占据，0 表示只保留原障碍格。
+inflation_radius: 0.25  # 格心距在此半径内的一并标占据，0 表示只保留原障碍格。
 
 # 导航节点订阅上述规划地图，以及以下里程计和目标。
 odometry_topic: /Odometry                 # FAST-LIO，Odometry，世界帧下的 IMU 位姿。
+wheel_odometry_topic: /odom               # WHEELTEC 实测底盘系平面速度，m/s。
 goal_topic: /person/position              # 导航订阅的目标点，PointStamped，源帧 XYZ（米）。
 goal_tf_wait_s: 0.15                      # 目标先到时，最多等待覆盖其采集时刻的 TF（秒）。
-input_timeout_s: 0.20                     # 仅检查地图和里程计的时效（秒）。目标持续保留。
+input_timeout_s: 0.20                     # 地图与定位采集时戳允许的最大绝对差（秒）。
+yield_half_width_m: 0.15                   # 固定停车区半宽（米），以底盘系原点为中心。
+yield_lookahead_s: 0.50                    # 轮速外推时间（秒），当前暂停外推。
+yield_hold_s: 1.00                         # 停车框命中后保持停车的时间（秒）。到时重新检查。
 state_topic: /navigation/state            # 预留状态话题；当前从节点日志查看状态切换。
-path_topic: /local_planned_path           # 输出 nav_msgs/Path，世界系 XY（米）；受阻或等待时为空。
+path_topic: /local_planned_path           # 输出 nav_msgs/Path，世界系 XY（米）；让行、受阻或等待时为空。

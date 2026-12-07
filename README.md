@@ -31,7 +31,7 @@ Livox MID360
                  └─ navigation_node.py (/Odometry + 占用图 + 目标 /person/position)
                       └─▶ /local_planned_path (世界系 A* 路径，受阻/等待发空)
                            └─ base_controller/path_tracker.py (20 Hz，结合 /odom 轮速外推)
-                                └─▶ /target_cmd_vel (单位方向平移 + 偏航误差)
+                                └─▶ /target_cmd_vel (底盘系比例平移)
                                      └─ base_controller_node (C++14 统一限速 + 0.5 s 超时发零)
                                           └─▶ /cmd_vel ──▶ turn_on_wheeltec_robot ──▶ 串口底盘
 ```

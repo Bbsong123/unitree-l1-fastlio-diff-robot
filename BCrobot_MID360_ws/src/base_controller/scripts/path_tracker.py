@@ -155,7 +155,8 @@ class Tracker:
         """event 为 ROS 定时器传入的 TimerEvent。
 
         取一次最新底盘 TF 和轮速缓存快照，用同一时刻计算各路径点的底盘 XY（米），只越过容差内的点。
-        发布底盘系单位方向平移请求 vx、vy（m/s）和朝向误差 wz（rad/s），实际速度上限交给末端转发限制。
+        以 3 s⁻¹ 的比例增益将底盘系位置误差换算为平移请求 vx、vy（m/s），wz 为 0。
+        通过 /target_cmd_vel 发布 Twist，平面合速度由末端转发节点限幅。
         路径过期、缺 TF、完成或无路径时发零。
         新路径或关闭先于本轮计算完成时丢弃结果。更新索引，返回 None。
         """
@@ -184,13 +185,12 @@ class Tracker:
                         if not math.isfinite(distance):
                             raise ValueError('底盘系距离无效')
                         if distance > self.tolerance:
-                            # 沿底盘系单位方向请求平移（1 m/s），朝向超出容差时按偏航误差（rad/s）请求转向；
-                            # 上层不设速度上限，统一由末端 base_controller_node 限幅。
-                            command.linear.x = x / distance
-                            command.linear.y = y / distance
-                            yaw = math.atan2(y, x)
-                            if abs(yaw) > self.yaw_tolerance:
-                                command.angular.z = yaw
+                            # 保留底盘系误差的方向，按比例生成平移速度，合速度交给末端限幅。
+                            command.linear.x = 3 * x
+                            command.linear.y = 3 * y
+                            # yaw = math.atan2(y, x)
+                            # if abs(yaw) > self.yaw_tolerance:
+                            #     command.angular.z = yaw
                             break
                         index += 1
                 except (ValueError, tf2_ros.TransformException) as error:

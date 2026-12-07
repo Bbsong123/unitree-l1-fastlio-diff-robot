@@ -75,19 +75,19 @@ roslaunch bcrobot_bringup mid360_drive.launch
 
 只启动底盘串口驱动时，运行 `roslaunch bcrobot_bringup chassis.launch`。
 
-bringup 默认启动速度转发和路径跟踪，收到有效路径即可平移与转向，无需终端按键。
+bringup 默认启动速度转发和路径跟踪，收到有效路径即可平移，无需终端按键。
 跟踪器订阅 `/local_planned_path`，每 50 ms 用最新底盘 TF 计算一次 `/target_cmd_vel`。
 同时用 `/odom` 的底盘速度补偿 TF 时刻至本轮控制时刻的运动。轮速缺失或间隔过大时回退到原 TF。
 可在 `path_tracker.yaml` 设置反馈话题及速度样本的最大沿用时间（默认 0.15 s），话题设为空字符串可关闭补偿。
 每条多点路径的首点是规划起点，从第二点开始依次跟踪，进入 0.03 m 容差再追下一点；单点按目标处理。
 空路径立即发零；路径超过 0.5 s 未刷新、动态 TF 过期或缺失时发零。独立验证时关闭底盘串口。
 路径参数见 `src/base_controller/config/path_tracker.yaml`。仅观察规划时传 `start_tracker:=false`。
-跟踪器按底盘系单位方向（`x/distance`、`y/distance`）生成平移请求，朝向超出容差时输出偏航角误差 `yaw`；
+跟踪器按底盘系位置误差生成平移请求 `vx=3*x`、`vy=3*y`，当前关闭路径跟踪的偏航输出。
 平面合速度与角速度的上限统一在 `src/base_controller/config/base_controller.yaml` 中设置，`base_controller_node` 限幅后向底盘发布 `/cmd_vel`。
 
 两个测试脚本位于 `src/bcrobot_bringup/test_controler/`。需要 F/空格控制平移时，整车启动传 `keyboard_test:=true`，
-再在交互终端运行 `rosrun bcrobot_bringup terminal_keys.py`。此模式初始只转向，
-F 允许平移，空格立即发零并退回只转向。远程操作使用 `ssh -t nuc`。
+再在交互终端运行 `rosrun bcrobot_bringup terminal_keys.py`。此模式初始禁止平移，
+F 允许平移，空格立即发零并撤销平移许可。远程操作使用 `ssh -t nuc`。
 
 整车 launch 随导航默认启动 `rviz_goal_relay`。每次点击 RViz **2D Nav Goal**，位置、坐标系和时戳通过
 `/person/position` 发给导航。用 `rosnode kill /rviz_goal_relay` 正常关闭时，脚本在同一话题发空目标，导航立即撤销并发空路径。
@@ -105,7 +105,7 @@ rosrun base_controller keyboard.py
 `roslaunch bcrobot_bringup mid360_drive.launch` 默认随 FAST-LIO 启动局部占用地图节点和导航状态节点。
 如果点云和底盘安装 TF 已由其他入口提供，也可单独运行 `roslaunch lidar_avoidance lidar_avoidance.launch`。
 默认订阅 `/cloud_registered`，以点云时刻的 `base_footprint` 判断离地高度，每帧独立投影到 `camera_init`。
-窗口内的栅格只要落入一个通过高度筛选的点就标为原始障碍格，随后应用膨胀。
+窗口内的栅格只要落入一个通过高度筛选的点就标为原始障碍格，随后按默认 0.25 m 半径膨胀。
 `/local_occupancy_grid` 发布障碍 `100` 与未知 `-1`，窗口按整格随车移动。
 `/local_planning_grid` 向导航发布 `lidar_avoidance/LocalPlanningGrid`，包含同帧 `occupancy` 和按行排列的 `float32[] distance_m`。
 两层共享时戳、坐标系、分辨率及原点。距离是到最近原始障碍格心的米制距离，无障碍时全为 `+Inf`。
@@ -118,14 +118,18 @@ Style 可选 `Flat Squares`，Size (m) 设为地图分辨率（默认 0.10 m）�
 
 ### A* 规划与导航状态
 
-在 `/navigation` 的节点日志里查看状态变化。地图或里程计缺失、过期时为
-`WAIT_FOR_DATA`；两者新鲜且尚无目标时为 `WAIT_FOR_GOAL`。导航通过 `goal_topic`
+在 `/navigation` 的节点日志里查看状态变化。目标、点云、轮速、地图或定位尚未到达，
+地图与定位的采集时戳相差超过 0.20 s，或底盘 TF 不可用时，均进入 `WAIT`。两路缓存时戳仍配对时，可以继续供规划使用。
+导航通过 `goal_topic`
 （默认 `/person/position`）接收 `geometry_msgs/PointStamped`。目标按采集时戳换到地图世界帧（默认 `camera_init`）后缓存；
 该时刻的 TF 不可用时跳过本条目标。节点持续保留上一个有效目标，直到收到另一个有效目标。
+导航订阅 `/cloud_registered_body`，变换到 `base_footprint` 后筛选高度 0.03–0.45 m，缓存最新一帧的底盘系 XY。点云和轮速断流后仍会使用最后一帧缓存。
 
-导航缓存同帧占用图和二维距离场。每 0.1 秒，输入就绪时用里程计时刻的底盘 TF 作为起点，在占用层搜索八邻域 A* 路径。
-未知格允许通过，斜向移动时检查格角两侧。找到路径为 `READY`，无解或起终点越窗为 `BLOCKED`。
-在 RViz 添加 Path，选择 `/local_planned_path` 观察结果。等待或受阻时路径清空。
+导航以 20 Hz 运行，在底盘系原点使用半宽 0.15 m 的固定停车框，速度外推暂时停用。有障碍点落入框内便进入 `YIELD` 并发空路径。
+每次触发后停 1.00 s，到时用当前缓存的点云重新检查。仍命中则开始下一轮停车，清开则重新规划。以上参数可在 `lidar_avoidance.yaml` 调整。
+停车检查通过后，用定位时刻的底盘 TF 作为起点，执行带离障代价的八邻域 A*。
+未知格允许通过，斜向移动时检查格角两侧。有路径时进入 `TRACK` 并交给跟踪器执行，A* 未返回路径时进入 `BLOCKED`。
+在 RViz 添加 Path，选择 `/local_planned_path` 观察结果。让行、等待或受阻时路径清空。
 
 ## 替换范围
 
