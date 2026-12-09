@@ -12,6 +12,50 @@ from std_msgs.msg import Bool
 from tf2_geometry_msgs import do_transform_point
 import tf2_ros
 
+
+class PathLine:
+    """在原始 Path 的坐标系内按米查询二维折线。"""
+
+    def __init__(self, path):
+        self.frame_id = path.header.frame_id
+        self.original_path = path
+        self.getlength()
+
+    def getlength(self):
+        """计算每个原始路径点的累计弧长和路径总长。"""
+        poses = self.original_path.poses
+        self.sections = [0.0] if poses else []
+        for left_pose, right_pose in zip(poses, poses[1:]):
+            left = left_pose.pose.position
+            right = right_pose.pose.position
+            segment_length = math.hypot(right.x - left.x, right.y - left.y)
+            self.sections.append(self.sections[-1] + segment_length)
+        self.line_length = self.sections[-1] if self.sections else 0.0
+
+    def GetSample(self, s_m):
+        """返回沿线第 s_m 米的 [x, y, yaw]，超出范围时取端点。
+
+        拐点取进入该点的方向。空路径返回 []，零长路径的 yaw 为 None。
+        """
+        poses = self.original_path.poses
+        if not poses:
+            return []
+        if self.line_length == 0.0:
+            point = poses[0].pose.position
+            return [point.x, point.y, None]
+
+        s_m = min(max(s_m, 0.0), self.line_length)
+        for i in range(1, len(self.sections)):
+            start_s, end_s = self.sections[i - 1], self.sections[i]
+            if start_s < end_s and start_s <= s_m <= end_s:
+                left = poses[i - 1].pose.position
+                right = poses[i].pose.position
+                dx, dy = right.x - left.x, right.y - left.y
+                ratio = (s_m - start_s) / (end_s - start_s)
+                return [left.x + ratio * dx, left.y + ratio * dy, math.atan2(dy, dx)]
+        return []
+
+
 class Tracker:
     def __init__(self):
         """无显式参数，按定时器周期跟踪 Path。
