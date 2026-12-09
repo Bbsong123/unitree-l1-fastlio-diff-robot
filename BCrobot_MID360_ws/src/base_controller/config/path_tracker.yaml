@@ -3,8 +3,9 @@ path_topic: /local_planned_path
 control_rate_hz: 20.0    # 路径控制周期频率（Hz）。
 # 向 C++ 转发节点发布 geometry_msgs/Twist，底盘 X 前、Y 左，平移 m/s、旋转 rad/s。
 command_topic: /target_cmd_vel
-goal_tolerance: 0.03   # 平面距离不超过此值时发零，米。
-yaw_tolerance_deg: 5.0  # 目标与底盘 +X 的平面夹角在此范围内时不转动，度。
+goal_tolerance: 0.03   # 到路径终点的平面距离不超过此值时发零，米。
+reference_speed_mps: 0.2  # 预测参考在路径弧长上的推进速度，m/s。
+horizon_steps: 10      # MPC 预测步数，步长等于控制周期。
 max_age_s: 0.5        # 路径时戳及动态 TF 相对当前 ROS 时间的最大偏差，秒。
 odom_topic: /odom     # WHEELTEC 底盘速度反馈；设为空字符串时只用 TF。
 odom_max_age_s: 0.15  # 每条轮速最多沿用的时长（秒），超出时整轮回退到原始 TF。

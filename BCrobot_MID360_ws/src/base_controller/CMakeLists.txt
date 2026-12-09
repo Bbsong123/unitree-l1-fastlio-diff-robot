@@ -16,6 +16,10 @@ target_link_libraries(base_controller_node ${catkin_LIBRARIES})
 
 catkin_install_python(PROGRAMS scripts/keyboard.py scripts/path_tracker.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+# 与 path_tracker.py 的 devel 转发脚本和 install 入口放在同一目录，供 Python 导入。
+configure_file(scripts/mpc_controller.py
+  "${CATKIN_DEVEL_PREFIX}/${CATKIN_PACKAGE_BIN_DESTINATION}/mpc_controller.py" COPYONLY)
+install(FILES scripts/mpc_controller.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
 # 保留基本安装规则，便于在 NUC 上使用 catkin 的运行/安装目录。
 install(TARGETS base_controller_node

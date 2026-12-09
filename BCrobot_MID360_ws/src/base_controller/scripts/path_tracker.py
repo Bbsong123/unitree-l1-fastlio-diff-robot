@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""按路径顺序选点，将当前底盘系误差换算成全向速度。"""
+"""用轮速外推车位，按弧长采样局部路径并跟踪。"""
 
 import math
 from collections import deque
 from threading import RLock
 
-from geometry_msgs.msg import PointStamped, Twist
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry, Path
 import rospy
 from std_msgs.msg import Bool
-from tf2_geometry_msgs import do_transform_point
 import tf2_ros
+from mpc_controller import MPCController
 
 
 class PathLine:
@@ -55,30 +55,60 @@ class PathLine:
                 return [left.x + ratio * dx, left.y + ratio * dy, math.atan2(dy, dx)]
         return []
 
+    def project(self, x, y):
+        """x、y 为底盘中心在路径帧中的浮点坐标，单位米，来自当前外推车位。
+
+        返回距车最近的折线点的累计弧长（浮点数，米），从首点沿 poses 顺序计量。
+        距离相同取最前面的线段，空路径或零长路径返回 0.0，不修改路径。
+        """
+        best_distance_sq = math.inf
+        best_s = 0.0
+        poses = self.original_path.poses
+        for i, (left_pose, right_pose) in enumerate(zip(poses, poses[1:]), 1):
+            start_s, end_s = self.sections[i - 1], self.sections[i]
+            if start_s == end_s:
+                continue
+            left = left_pose.pose.position
+            right = right_pose.pose.position
+            dx, dy = right.x - left.x, right.y - left.y
+            offset_x, offset_y = x - left.x, y - left.y
+            # 先投影到直线，再把比例截到线段内部。
+            ratio = (offset_x * dx + offset_y * dy) / (dx * dx + dy * dy)
+            ratio = min(max(ratio, 0.0), 1.0)
+            distance_sq = (offset_x - ratio * dx)**2 + (offset_y - ratio * dy)**2
+            if distance_sq < best_distance_sq:
+                best_distance_sq = distance_sq
+                best_s = start_s + ratio * (end_s - start_s)
+        return best_s
+
 
 class Tracker:
     def __init__(self):
         """无显式参数，按定时器周期跟踪 Path。
 
-        读取私有参数，创建 TF 监听、订阅和速度发布者。默认允许平移，键盘测试模式初始只转向。
-        可订阅底盘轮速并缓存短时历史。返回 None；容差、时效或控制频率不合法时抛出 ValueError。
+        读取参数并创建 MPC、TF 监听、订阅和速度发布者。默认允许平移，键盘测试模式初始只转向。
+        可订阅底盘轮速并缓存短时历史。返回 None，控制参数不合法时抛出 ValueError。
         """
         self.base = rospy.get_param('/bcrobot_mount/frames/base', 'base_footprint')
         self.tolerance = float(rospy.get_param('~goal_tolerance', 0.03))
-        self.yaw_tolerance = math.radians(float(rospy.get_param('~yaw_tolerance_deg', 5)))
         self.max_age = float(rospy.get_param('~max_age_s', 0.5))
         self.odom_max_age = float(rospy.get_param('~odom_max_age_s', 0.15))
         rate = float(rospy.get_param('~control_rate_hz', 20))
-        if (not all(math.isfinite(v) and v > 0 for v in
-                    (self.tolerance, self.max_age, self.odom_max_age, rate))
-                or not 0 < self.yaw_tolerance < math.pi):
-            raise ValueError('无效的跟踪容差、时效或控制频率')
+        self.reference_speed = float(rospy.get_param('~reference_speed_mps', 0.2))
+        horizon_steps = int(rospy.get_param('~horizon_steps', 10))
+        # 预测与末端转发共用限值，单独启动跟踪器时使用仓库默认值。
+        max_linear = float(rospy.get_param('base_controller_node/max_linear_speed', 1.0))
+        max_angular = float(rospy.get_param('base_controller_node/max_angular_speed', 0.8))
+        if not all(math.isfinite(v) and v > 0 for v in (
+                self.tolerance, self.max_age, self.odom_max_age, rate,
+                self.reference_speed, horizon_steps, max_linear, max_angular)):
+            raise ValueError('无效的路径跟踪参数')
+        self.mpc = MPCController(1.0 / rate, horizon_steps, max_linear, max_angular)
         self.buffer = tf2_ros.Buffer()
         self.listener = tf2_ros.TransformListener(self.buffer)
         self.lock = RLock()
         self.odom_samples = deque(maxlen=128)
         self.route = None
-        self.index = 0
         keyboard_test = rospy.get_param('~keyboard_test', False)
         self.enabled = not keyboard_test
         self.closed = False
@@ -119,7 +149,8 @@ class Tracker:
         """path 为导航发布的 nav_msgs/Path，header 是路径帧与规划时刻。
 
         poses 按行驶顺序保存米制 XYZ，多点首项为本轮规划起点，单点为目标。
-        新路径整体替换；空、无效或过期输入立即撤销并发零。返回 None。
+        在原路径帧（导航默认 camera_init）构造并替换 PathLine。
+        空、无效或过期输入立即撤销并发零，返回 None。
         """
         header = path.header
         points = [p.pose.position for p in path.poses]
@@ -128,11 +159,11 @@ class Tracker:
             points = []
         valid = (header.frame_id and points and
                  all(math.isfinite(v) for p in points for v in (p.x, p.y, p.z)))
+        route = (header, PathLine(path)) if valid else None
         with self.lock:
             if not self.closed:
-                self.route = (header, points) if valid else None
-                self.index = 1 if len(points) > 1 else 0
-                if not valid:
+                self.route = route
+                if route is None:
                     self.pub.publish(Twist())
 
     def expired(self, stamp):
@@ -154,18 +185,19 @@ class Tracker:
             if not self.odom_samples or stamp > self.odom_samples[-1][0]:
                 self.odom_samples.append((stamp, *velocity))
 
-    def extrapolate_point(self, x, y, tf_stamp, now, samples):
-        """x、y 为最新 TF 换算出的目标点坐标（米），沿 TF 时刻的底盘 X 前、Y 左。
+    def extrapolate_pose(self, pose, tf_stamp, now, samples):
+        """pose 是 TF 给出的底盘位姿 (x, y, yaw)，在路径帧内，单位是米、米、弧度。
 
         tf_stamp、now 为同一 ROS 时钟的 rospy.Time，分别是 TF 时刻和本轮控制时刻。
-        samples 为按时戳升序的 (rospy.Time, vx, vy, wz) 元组序列，来自本轮轮速缓存快照。
-        返回当前底盘系目标点 (x, y)，单位米。无动态时戳或有效轮速未覆盖该时段时返回原坐标。
-        不修改目标点和轮速缓存，不发布消息。
+        samples 是轮速快照，按时戳升序存 (rospy.Time, vx, vy, wz)，后三项沿底盘
+        X 前、Y 左、Z 上，单位 m/s、m/s、rad/s。
+        返回当前车位 (x, y, yaw)，与 pose 同系，供投影和参考换系使用。
+        无可用积分区间或轮速未覆盖时返回原 pose，不修改缓存或发布消息。
         """
         if tf_stamp.is_zero() or tf_stamp >= now:
-            return x, y
+            return pose
 
-        dx = dy = yaw = 0.0
+        x, y, yaw = pose
         start = tf_stamp
         previous = None
         # 每条速度保持到下一条样本或当前时刻。锚点以前的样本只用来确定起始速度。
@@ -176,73 +208,71 @@ class Tracker:
                 continue
             end = min(stamp, now)
             if previous is None or (end - previous[0]).to_sec() > self.odom_max_age:
-                return x, y
+                return pose
             _, vx, vy, wz = previous
             dt = (end - start).to_sec()
             delta_yaw = wz * dt
-            # 用段中航向把本段速度转回 TF 时刻的底盘轴，再累加位移。
+            # 用段中航向把底盘速度旋到路径系，再累加位移。
             mid_yaw = yaw + delta_yaw / 2.0
             cosine, sine = math.cos(mid_yaw), math.sin(mid_yaw)
-            dx += (cosine * vx - sine * vy) * dt
-            dy += (sine * vx + cosine * vy) * dt
+            x += (cosine * vx - sine * vy) * dt
+            y += (sine * vx + cosine * vy) * dt
             yaw += delta_yaw
             if end == now:
                 break
             start, previous = end, sample
 
-        # 先减去旧底盘系里车身的位移，再用逆旋转得到当前底盘系误差。
-        x, y = x - dx, y - dy
-        cosine, sine = math.cos(yaw), math.sin(yaw)
-        return cosine * x + sine * y, -sine * x + cosine * y
+        return x, y, yaw
 
     def control_tick(self, event):
-        """event 为 ROS 定时器传入的 TimerEvent。
+        """event 为 ROS 定时器传入的 TimerEvent，控制时刻取本轮 rospy.Time.now()。
 
-        取一次最新底盘 TF 和轮速缓存快照，用同一时刻计算各路径点的底盘 XY（米），只越过容差内的点。
-        以 3 s⁻¹ 的比例增益将底盘系位置误差换算为平移请求 vx、vy（m/s），wz 为 0。
-        通过 /target_cmd_vel 发布 Twist，平面合速度由末端转发节点限幅。
-        路径过期、缺 TF、完成或无路径时发零。
-        新路径或关闭先于本轮计算完成时丢弃结果。更新索引，返回 None。
+        用路径系车位求当前弧长，采样并换到固定在本轮起点的底盘系。
+        发布 MPC 首步 Twist，底盘 X 前、Y 左、Z 上，单位为 m/s、m/s、rad/s。
+        缺路径、位姿无效、到点或无解时发零，换路或关闭时丢弃已算出的旧速度。
+        返回 None。读路径与轮速快照，发布前复查路径时效及键盘许可。
         """
         with self.lock:
-            route, index = self.route, self.index
+            route = self.route
             samples = tuple(self.odom_samples)
         command = Twist()
-        if route is not None:
-            header, points = route
-            if index < len(points) and not self.expired(header.stamp):
-                try:
-                    transform = None
-                    if header.frame_id != self.base:
-                        transform = self.buffer.lookup_transform(self.base, header.frame_id,
-                                                                 rospy.Time(0))
-                        if self.expired(transform.header.stamp):
-                            raise ValueError('底盘 TF 过期')
-                    now = rospy.Time.now()
-                    while index < len(points):
-                        point = points[index]
-                        x, y = point.x, point.y
-                        if transform is not None:
-                            point = do_transform_point(PointStamped(header=header, point=point), transform).point
-                            x, y = self.extrapolate_point(point.x, point.y, transform.header.stamp, now, samples)
-                        distance = math.hypot(x, y)
-                        if not math.isfinite(distance):
-                            raise ValueError('底盘系距离无效')
-                        if distance > self.tolerance:
-                            # 保留底盘系误差的方向，按比例生成平移速度，合速度交给末端限幅。
-                            command.linear.x = 3 * x
-                            command.linear.y = 3 * y
-                            # yaw = math.atan2(y, x)
-                            # if abs(yaw) > self.yaw_tolerance:
-                            #     command.angular.z = yaw
-                            break
-                        index += 1
-                except (ValueError, tf2_ros.TransformException) as error:
-                    rospy.logwarn_throttle(5, '跟踪等待有效位姿：%s', error)
+        if route is not None and not self.expired(route[0].stamp):
+            _, line = route
+            try:
+                pose = (0.0, 0.0, 0.0)
+                if line.frame_id != self.base:
+                    tf = self.buffer.lookup_transform(line.frame_id, self.base, rospy.Time(0))
+                    if self.expired(tf.header.stamp):
+                        raise ValueError('底盘 TF 过期')
+                    t, q = tf.transform.translation, tf.transform.rotation
+                    yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                                     1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+                    pose = self.extrapolate_pose((t.x, t.y, yaw), tf.header.stamp,
+                                                 rospy.Time.now(), samples)
+                x, y, yaw = pose
+                if not all(map(math.isfinite, pose)):
+                    raise ValueError('外推底盘位姿无效')
+                goal_x, goal_y, _ = line.GetSample(line.line_length)
+                if math.hypot(goal_x - x, goal_y - y) > self.tolerance:
+                    s0 = line.project(x, y)
+                    cosine, sine = math.cos(yaw), math.sin(yaw)
+                    step_m = self.reference_speed * self.mpc.dt_s
+                    reference = []
+                    for k in range(1, self.mpc.horizon_steps + 1):
+                        ref_x, ref_y, ref_yaw = line.GetSample(s0 + k * step_m)
+                        dx, dy = ref_x - x, ref_y - y
+                        # 各预测步共用本轮底盘轴，首步速度可直接填入 Twist。
+                        reference.append((cosine * dx + sine * dy, -sine * dx + cosine * dy,
+                                          0.0 if ref_yaw is None else ref_yaw - yaw))
+                    velocity = self.mpc.solve((0.0, 0.0, 0.0), reference)
+                    if velocity is not None:
+                        command.linear.x, command.linear.y, command.angular.z = velocity
+            except (ValueError, tf2_ros.TransformException) as error:
+                rospy.logwarn_throttle(5, '路径跟踪等待有效位姿：%s', error)
+
         with self.lock:
             if self.closed or self.route is not route:
                 return
-            self.index = index
             if route is not None and self.expired(route[0].stamp):
                 self.route = None
                 command = Twist()

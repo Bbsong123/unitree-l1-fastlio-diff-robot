@@ -31,12 +31,12 @@ Livox MID360
                  └─ navigation_node.py (/Odometry + 占用图 + 目标 /person/position)
                       └─▶ /local_planned_path (世界系 A* 路径，受阻/等待发空)
                            └─ base_controller/path_tracker.py (20 Hz，结合 /odom 轮速外推)
-                                └─▶ /target_cmd_vel (底盘系比例平移)
+                                └─▶ /target_cmd_vel (MPC 首步底盘速度)
                                      └─ base_controller_node (C++14 统一限速 + 0.5 s 超时发零)
                                           └─▶ /cmd_vel ──▶ turn_on_wheeltec_robot ──▶ 串口底盘
 ```
 
-- **统一末端限幅**：`path_tracker.py` 与 `keyboard.py` 不在上层设置速度上限；所有运动速度上限与断流发零统一由 [`base_controller.yaml`](BCrobot_MID360_ws/src/base_controller/config/base_controller.yaml)（当前默认 `1.0 m/s`、`0.8 rad/s`、`0.5 s`）在 `base_controller_node` 执行。
+- **统一末端限幅**：MPC 读取 [`base_controller.yaml`](BCrobot_MID360_ws/src/base_controller/config/base_controller.yaml) 加载的速度上限。实际运动限幅与断流发零由 `base_controller_node` 执行，仓库默认 `1.0 m/s`、`0.8 rad/s` 和 `0.5 s`。
 - **坐标系约定**：世界坐标为 `camera_init`，底盘坐标 `base_footprint` 采用 `X 前、Y 左、Z 上`、`wz` 逆时针为正；安装外参和帧名集中配置在 [`sensor_mount.yaml`](BCrobot_MID360_ws/src/bcrobot_bringup/config/sensor_mount.yaml)。
 
 ---
