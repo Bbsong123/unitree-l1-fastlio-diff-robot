@@ -1,13 +1,10 @@
 <launch>
   <arg name="start_tracker" default="true"/>
-  <arg name="keyboard_test" default="false"/>
 
   <node pkg="base_controller" type="base_controller_node"
         name="base_controller_node" output="screen">
     <!-- 在节点内部加载，C++ 通过 ~input_topic 等私有参数直接读取。 -->
     <rosparam command="load" file="$(find base_controller)/config/base_controller.yaml"/>
   </node>
-  <include if="$(arg start_tracker)" file="$(find base_controller)/launch/path_tracker.launch">
-    <arg name="keyboard_test" value="$(arg keyboard_test)"/>
-  </include>
+  <include if="$(arg start_tracker)" file="$(find base_controller)/launch/path_tracker.launch"/>
 </launch>

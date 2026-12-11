@@ -2,7 +2,7 @@
 
 基于 **ROS1 Noetic**、**Livox MID360 激光雷达**、**FAST-LIO** 与 **WHEELTEC 三轮全向底盘** 的实验机器人工作空间（Ubuntu 20.04 / C++14）。
 
-主线代码位于 [`BCrobot_MID360_ws/`](BCrobot_MID360_ws/README.md)，包含 MID360 驱动接入、实时 3D 激光惯导定位、单帧局部占用地图与 A* 规划、轮速外推路径跟踪以及末端统一速度限幅控制。仓库中同时附带早期 `L1` 与 `L2` 雷达适配目录作为边缘参考。
+主线代码位于 [`BCrobot_MID360_ws/`](BCrobot_MID360_ws/README.md)，包含 MID360 驱动接入、实时 3D 激光惯导定位、单帧局部占用地图与 A* 规划、基于轮速推进弧长的 MPC 路径跟踪以及末端统一速度限幅控制。仓库中同时附带早期 `L1` 与 `L2` 雷达适配目录作为边缘参考。
 
 ---
 
@@ -30,7 +30,7 @@ Livox MID360
                  ├─ occupancy_grid_node.py ──▶ /local_occupancy_grid (0.03~0.45 m 障碍投影)
                  └─ navigation_node.py (/Odometry + 占用图 + 目标 /person/position)
                       └─▶ /local_planned_path (世界系 A* 路径，受阻/等待发空)
-                           └─ base_controller/path_tracker.py (20 Hz，结合 /odom 轮速外推)
+                           └─ base_controller/path_tracker.py (20 Hz，用 /odom 推进弧长)
                                 └─▶ /target_cmd_vel (MPC 首步底盘速度)
                                      └─ base_controller_node (C++14 统一限速 + 0.5 s 超时发零)
                                           └─▶ /cmd_vel ──▶ turn_on_wheeltec_robot ──▶ 串口底盘

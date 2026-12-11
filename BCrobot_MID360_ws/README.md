@@ -75,21 +75,15 @@ roslaunch bcrobot_bringup mid360_drive.launch
 
 只启动底盘串口驱动时，运行 `roslaunch bcrobot_bringup chassis.launch`。
 
-bringup 默认启动速度转发和路径跟踪，收到有效路径即可平移，无需终端按键。
+bringup 默认启动速度转发和路径跟踪。
 跟踪器订阅 `/local_planned_path`，每 50 ms 用最新底盘 TF 计算一次 `/target_cmd_vel`。
-同时用 `/odom` 的底盘速度补偿 TF 时刻至本轮控制时刻的运动。轮速缺失或间隔过大时回退到原 TF。
-可在 `path_tracker.yaml` 设置反馈话题及速度样本的最大沿用时间（默认 0.15 s），话题设为空字符串可关闭补偿。
-跟踪器缓存世界系折线，每轮把外推车位投影到最近线段，从所得弧长进度采样未来参考。
-MPC 使用当前底盘系的参考位置和路径切向，发布第一步平移与偏航速度。单点按定点跟踪，到终点 0.03 m 内发零。
-空路径立即发零；路径超过 0.5 s 未刷新、动态 TF 过期或缺失、MPC 求解失败时发零。
-预测步数和参考速度见 `src/base_controller/config/path_tracker.yaml`，默认 10 步和 0.2 m/s。
+收到新路径时弧长清零，每轮用 `/odom` 前向轮速积分推进弧长。预测参考按实测前向速度采样，轮速为零时用 0.25 m/s 采样。
+MPC 在世界系求解，将首步平移速度旋回底盘系后发布。到终点 0.03 m 内或弧长到达路径末端时发零。
+空路径立即发零。控制周期缺少有效路径、TF 或轮速，或 MPC 求解失败时发零。
+时效和预测步数见 `src/base_controller/config/path_tracker.yaml`。默认路径和动态 TF 最大偏差为 0.5 s，轮速为 0.15 s，预测 10 步。
 平面合速度和角速度上限见 `src/base_controller/config/base_controller.yaml`，`base_controller_node` 限幅后向底盘发布 `/cmd_vel`。
 运行跟踪器需给 ROS 使用的 Python 安装 OSQP。NUC 若使用 Python 3.8，可安装 `python3 -m pip install --user osqp==0.6.7.post3`。
 独立验证时关闭底盘串口。仅观察规划时传 `start_tracker:=false`。
-
-两个测试脚本位于 `src/bcrobot_bringup/test_controler/`。需要 F/空格控制平移时，整车启动传 `keyboard_test:=true`，
-再在交互终端运行 `rosrun bcrobot_bringup terminal_keys.py`。此模式初始禁止平移，
-F 允许平移，空格立即发零并撤销平移许可。远程操作使用 `ssh -t nuc`。
 
 整车 launch 随导航默认启动 `rviz_goal_relay`。每次点击 RViz **2D Nav Goal**，位置、坐标系和时戳通过
 `/person/position` 发给导航。用 `rosnode kill /rviz_goal_relay` 正常关闭时，脚本在同一话题发空目标，导航立即撤销并发空路径。

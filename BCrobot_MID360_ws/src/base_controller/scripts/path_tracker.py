@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""用轮速外推车位，按弧长采样局部路径并跟踪。"""
+"""缓存路径和轮速，提供定时路径跟踪入口。"""
 
 import math
 from collections import deque
-from threading import RLock
 
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry, Path
 import rospy
-from std_msgs.msg import Bool
 import tf2_ros
 from mpc_controller import MPCController
 
@@ -86,7 +84,7 @@ class Tracker:
     def __init__(self):
         """无显式参数，按定时器周期跟踪 Path。
 
-        读取参数并创建 MPC、TF 监听、订阅和速度发布者。默认允许平移，键盘测试模式初始只转向。
+        读取参数并创建 MPC、TF 监听、订阅和速度发布者。
         可订阅底盘轮速并缓存短时历史。返回 None，控制参数不合法时抛出 ValueError。
         """
         self.base = rospy.get_param('/bcrobot_mount/frames/base', 'base_footprint')
@@ -106,18 +104,12 @@ class Tracker:
         self.mpc = MPCController(1.0 / rate, horizon_steps, max_linear, max_angular)
         self.buffer = tf2_ros.Buffer()
         self.listener = tf2_ros.TransformListener(self.buffer)
-        self.lock = RLock()
         self.odom_samples = deque(maxlen=128)
-        self.route = None
-        keyboard_test = rospy.get_param('~keyboard_test', False)
-        self.enabled = not keyboard_test
+        self.path_line = None
         self.closed = False
+        self.progress_s = 0.0
         self.pub = rospy.Publisher(rospy.get_param('~command_topic', '/target_cmd_vel'), Twist, queue_size=1)
         rospy.on_shutdown(self.stop)
-        self.keys = None
-        if keyboard_test:
-            self.keys = rospy.Subscriber('/test_controler/translation_enabled', Bool,
-                                         self.set_translation, queue_size=1)
         self.sub = rospy.Subscriber(rospy.get_param('~path_topic', '/local_planned_path'),
                                     Path, self.on_path, queue_size=1)
         odom_topic = rospy.get_param('~odom_topic', '/odom')
@@ -125,33 +117,23 @@ class Tracker:
             self.odom_sub = rospy.Subscriber(odom_topic, Odometry, self.on_odometry, queue_size=10)
         self.timer = rospy.Timer(rospy.Duration(1.0 / rate), self.control_tick)
 
-    def set_translation(self, message):
-        """message 是键盘测试节点发送的 std_msgs/Bool，True 允许平移，False 立即发零并恢复只转向。
-
-        返回 None。许可和速度发布共用锁，退出后忽略操作。
-        """
-        with self.lock:
-            if not self.closed:
-                self.enabled = message.data
-                if not self.enabled:
-                    self.pub.publish(Twist())
-                rospy.loginfo('跟踪模式：%s', '允许平移' if self.enabled else '只转向')
-
     def stop(self):
-        """无参数；关闭时禁止后续指令，发布零 Twist；重复调用直接返回 None。"""
-        with self.lock:
-            if not self.closed:
-                self.closed = True
-                self.route = None
-                self.pub.publish(Twist())
+        """无参数。首次调用标记关闭、清空路径并发布零 Twist，返回 None。"""
+        if self.closed:
+            return
+        self.closed = True
+        self.path_line = None
+        self.pub.publish(Twist())
 
     def on_path(self, path):
         """path 为导航发布的 nav_msgs/Path，header 是路径帧与规划时刻。
 
         poses 按行驶顺序保存米制 XYZ，多点首项为本轮规划起点，单点为目标。
-        在原路径帧（导航默认 camera_init）构造并替换 PathLine。
-        空、无效或过期输入立即撤销并发零，返回 None。
+        在原路径帧（导航默认 camera_init）更新 path_line，弧长进度清零。
+        空、无效或过期输入清空路径并发零。退出后忽略操作，返回 None。
         """
+        if self.closed:
+            return
         header = path.header
         points = [p.pose.position for p in path.poses]
         if (header.stamp.is_zero() or self.expired(header.stamp)
@@ -159,12 +141,10 @@ class Tracker:
             points = []
         valid = (header.frame_id and points and
                  all(math.isfinite(v) for p in points for v in (p.x, p.y, p.z)))
-        route = (header, PathLine(path)) if valid else None
-        with self.lock:
-            if not self.closed:
-                self.route = route
-                if route is None:
-                    self.pub.publish(Twist())
+        self.path_line = PathLine(path) if valid else None
+        self.progress_s = 0.0
+        if not valid:
+            self.pub.publish(Twist())
 
     def expired(self, stamp):
         """stamp 为 ROS 消息或 TF 的 rospy.Time，返回非零时戳是否超过允许偏差（秒）。"""
@@ -174,113 +154,79 @@ class Tracker:
         """message 为 WHEELTEC 发布的 nav_msgs/Odometry，只读取接收时刻及底盘系速度。
 
         缓存 (rospy.Time, vx, vy, wz)，速度沿底盘 X 前、Y 左、Z 上，单位分别为 m/s、m/s、rad/s。
-        返回 None。持锁追加有效样本，自动淘汰最旧数据；帧名不符、零时戳、无效速度或乱序时忽略。
+        返回 None。追加有效样本并自动淘汰最旧数据；帧名不符、零时戳、无效速度或乱序时忽略。
         """
         stamp = message.header.stamp
         twist = message.twist.twist
         velocity = (twist.linear.x, twist.linear.y, twist.angular.z)
         if message.child_frame_id != self.base or stamp.is_zero() or not all(map(math.isfinite, velocity)):
             return
-        with self.lock:
-            if not self.odom_samples or stamp > self.odom_samples[-1][0]:
-                self.odom_samples.append((stamp, *velocity))
-
-    def extrapolate_pose(self, pose, tf_stamp, now, samples):
-        """pose 是 TF 给出的底盘位姿 (x, y, yaw)，在路径帧内，单位是米、米、弧度。
-
-        tf_stamp、now 为同一 ROS 时钟的 rospy.Time，分别是 TF 时刻和本轮控制时刻。
-        samples 是轮速快照，按时戳升序存 (rospy.Time, vx, vy, wz)，后三项沿底盘
-        X 前、Y 左、Z 上，单位 m/s、m/s、rad/s。
-        返回当前车位 (x, y, yaw)，与 pose 同系，供投影和参考换系使用。
-        无可用积分区间或轮速未覆盖时返回原 pose，不修改缓存或发布消息。
-        """
-        if tf_stamp.is_zero() or tf_stamp >= now:
-            return pose
-
-        x, y, yaw = pose
-        start = tf_stamp
-        previous = None
-        # 每条速度保持到下一条样本或当前时刻。锚点以前的样本只用来确定起始速度。
-        for sample in (*samples, (now, 0.0, 0.0, 0.0)):
-            stamp = sample[0]
-            if stamp <= tf_stamp:
-                previous = sample
-                continue
-            end = min(stamp, now)
-            if previous is None or (end - previous[0]).to_sec() > self.odom_max_age:
-                return pose
-            _, vx, vy, wz = previous
-            dt = (end - start).to_sec()
-            delta_yaw = wz * dt
-            # 用段中航向把底盘速度旋到路径系，再累加位移。
-            mid_yaw = yaw + delta_yaw / 2.0
-            cosine, sine = math.cos(mid_yaw), math.sin(mid_yaw)
-            x += (cosine * vx - sine * vy) * dt
-            y += (sine * vx + cosine * vy) * dt
-            yaw += delta_yaw
-            if end == now:
-                break
-            start, previous = end, sample
-
-        return x, y, yaw
+        if not self.odom_samples or stamp > self.odom_samples[-1][0]:
+            self.odom_samples.append((stamp, *velocity))
 
     def control_tick(self, event):
-        """event 为 ROS 定时器传入的 TimerEvent，控制时刻取本轮 rospy.Time.now()。
+        """event 为 rospy.Timer 传入的 TimerEvent，输入时效按当前 ROS 时间计算。
 
-        用路径系车位求当前弧长，采样并换到固定在本轮起点的底盘系。
-        发布 MPC 首步 Twist，底盘 X 前、Y 左、Z 上，单位为 m/s、m/s、rad/s。
-        缺路径、位姿无效、到点或无解时发零，换路或关闭时丢弃已算出的旧速度。
-        返回 None。读路径与轮速快照，发布前复查路径时效及键盘许可。
+        有效轮速的底盘前向速度（m/s）用于更新沿路径的弧长（米）。用路径系位姿和
+        参考求解 MPC，将首步速度旋到底盘系并发布 Twist，单位 m/s、m/s、rad/s。
+        输入缺失、过期、跟踪结束或求解失败时发布零 Twist。返回 None。
         """
-        with self.lock:
-            route = self.route
-            samples = tuple(self.odom_samples)
-        command = Twist()
-        if route is not None and not self.expired(route[0].stamp):
-            _, line = route
-            try:
-                pose = (0.0, 0.0, 0.0)
-                if line.frame_id != self.base:
-                    tf = self.buffer.lookup_transform(line.frame_id, self.base, rospy.Time(0))
-                    if self.expired(tf.header.stamp):
-                        raise ValueError('底盘 TF 过期')
-                    t, q = tf.transform.translation, tf.transform.rotation
-                    yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
-                                     1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-                    pose = self.extrapolate_pose((t.x, t.y, yaw), tf.header.stamp,
-                                                 rospy.Time.now(), samples)
-                x, y, yaw = pose
-                if not all(map(math.isfinite, pose)):
-                    raise ValueError('外推底盘位姿无效')
-                goal_x, goal_y, _ = line.GetSample(line.line_length)
-                if math.hypot(goal_x - x, goal_y - y) > self.tolerance:
-                    s0 = line.project(x, y)
-                    cosine, sine = math.cos(yaw), math.sin(yaw)
-                    step_m = self.reference_speed * self.mpc.dt_s
-                    reference = []
-                    for k in range(1, self.mpc.horizon_steps + 1):
-                        ref_x, ref_y, ref_yaw = line.GetSample(s0 + k * step_m)
-                        dx, dy = ref_x - x, ref_y - y
-                        # 各预测步共用本轮底盘轴，首步速度可直接填入 Twist。
-                        reference.append((cosine * dx + sine * dy, -sine * dx + cosine * dy,
-                                          0.0 if ref_yaw is None else ref_yaw - yaw))
-                    velocity = self.mpc.solve((0.0, 0.0, 0.0), reference)
-                    if velocity is not None:
-                        command.linear.x, command.linear.y, command.angular.z = velocity
-            except (ValueError, tf2_ros.TransformException) as error:
-                rospy.logwarn_throttle(5, '路径跟踪等待有效位姿：%s', error)
+        if self.closed:
+            return
+        line = self.path_line
+        if line is None or self.expired(line.original_path.header.stamp):
+            self.pub.publish(Twist())
+            return
+        if not self.odom_samples:
+            self.pub.publish(Twist())
+            return
+        stamp, vx, _, _ = self.odom_samples[-1]
+        if abs((rospy.Time.now() - stamp).to_sec()) > self.odom_max_age:
+            self.pub.publish(Twist())
+            return
+        try:
+            tf = self.buffer.lookup_transform(line.frame_id, self.base, rospy.Time(0))
+        except tf2_ros.TransformException:
+            self.pub.publish(Twist())
+            return
+        if self.expired(tf.header.stamp):
+            self.pub.publish(Twist())
+            return
 
-        with self.lock:
-            if self.closed or self.route is not route:
-                return
-            if route is not None and self.expired(route[0].stamp):
-                self.route = None
-                command = Twist()
-            if self.keys is not None and self.keys.get_num_connections() == 0:
-                self.enabled = False
-            if not self.enabled:
-                command.linear.x = command.linear.y = 0.0
-            self.pub.publish(command)
+        dt = self.mpc.dt_s
+        s = min(line.line_length, max(0, self.progress_s + dt * vx))
+        self.progress_s = s
+        now_position = tf.transform.translation
+        q = tf.transform.rotation
+        now_yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+            )
+        initial_pose = (now_position.x, now_position.y, now_yaw)
+        goal_x, goal_y, _ = line.GetSample(line.line_length)
+        dd = math.hypot(goal_x - now_position.x, goal_y - now_position.y)
+        if dd <= self.tolerance or s >= line.line_length:
+            self.pub.publish(Twist())
+            return
+        ref = []
+
+        for k in range(self.mpc.horizon_steps):
+            if vx == 0:
+                x_ref, y_ref, yaw_ref = line.GetSample(s + k * dt * 0.25)
+            else:
+                x_ref, y_ref, yaw_ref = line.GetSample(s + k * dt * vx)
+            ref.append([x_ref, y_ref, yaw_ref])
+        u_k  = self.mpc.solve(initial_pose, ref)
+        command = Twist()
+        if u_k is not None:
+            vx_world, vy_world, wz = u_k
+            c, sn = math.cos(now_yaw), math.sin(now_yaw)
+            command.linear.x = c * vx_world + sn * vy_world
+            command.linear.y = -sn * vx_world + c * vy_world
+            command.angular.z = wz
+        self.pub.publish(command)
+
+
 
 
 if __name__ == '__main__':

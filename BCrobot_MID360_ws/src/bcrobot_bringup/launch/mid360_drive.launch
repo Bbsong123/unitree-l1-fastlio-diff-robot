@@ -7,9 +7,8 @@
   <arg name="lidar_log_window" default="true"/>
   <arg name="start_lio" default="true"/>
   <arg name="start_chassis" default="true"/>
-  <!-- 实机默认启动路径跟踪；键盘许可仅在测试模式启用。 -->
+  <!-- 实机默认启动路径跟踪。 -->
   <arg name="start_tracker" default="true"/>
-  <arg name="keyboard_test" default="false"/>
   <arg name="lidar_config" default="$(find livox_ros_driver2)/config/MID360_config.json"/>
   <arg name="mount" default="$(find bcrobot_bringup)/config/sensor_mount.yaml"/>
 
@@ -36,6 +35,5 @@
         name="rviz_goal_relay" output="screen"/>
   <include file="$(find base_controller)/launch/base_controller.launch">
     <arg name="start_tracker" value="$(arg start_tracker)"/>
-    <arg name="keyboard_test" value="$(arg keyboard_test)"/>
   </include>
 </launch>

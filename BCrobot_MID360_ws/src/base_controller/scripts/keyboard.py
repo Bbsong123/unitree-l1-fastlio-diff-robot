@@ -21,7 +21,7 @@ def main():
     if not sys.stdin.isatty():
         raise SystemExit('键盘控制需要交互式终端，远程可用 ssh -t nuc。')
     if len(rospy.myargv()) != 1:
-        raise SystemExit('用法：rosrun base_controller keyboard.py。路径按键在启动路径的终端中输入。')
+        raise SystemExit('用法：rosrun base_controller keyboard.py')
     # 让 Ctrl+C 先退出按键循环，以便在 ROS 关闭前发送零速度。
     rospy.init_node('bcrobot_keyboard', disable_signals=True)
     topic = rospy.get_param('~command_topic', '/target_cmd_vel')
