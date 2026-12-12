@@ -77,8 +77,8 @@ roslaunch bcrobot_bringup mid360_drive.launch
 
 bringup 默认启动速度转发和路径跟踪。
 跟踪器订阅 `/local_planned_path`，每 50 ms 用最新底盘 TF 计算一次 `/target_cmd_vel`。
-收到新路径时弧长清零，每轮用 `/odom` 前向轮速积分推进弧长。预测参考按实测前向速度采样，轮速为零时用 0.25 m/s 采样。
-MPC 在世界系求解，将首步平移速度旋回底盘系后发布。到终点 0.03 m 内或弧长到达路径末端时发零。
+四向平移测试版收到新路径时弧长清零，每个有效控制周期按 `0.35 / control_rate_hz` 米推进当前弧长 s，即使静止也推进。第 1 至 N 拍按 `s + k * dt_mpc * 0.35` 米采样，预测步长与控制周期目前相同。`/odom` 仅用于轮速有效性和时效检查。
+MPC 在世界系求解，将首步平移速度按真实航向旋回底盘系后发布，输出角速度固定为零。到终点 0.03 m 内或弧长到达路径末端时发零。
 空路径立即发零。控制周期缺少有效路径、TF 或轮速，或 MPC 求解失败时发零。
 时效和预测步数见 `src/base_controller/config/path_tracker.yaml`。默认路径和动态 TF 最大偏差为 0.5 s，轮速为 0.15 s，预测 10 步。
 平面合速度和角速度上限见 `src/base_controller/config/base_controller.yaml`，`base_controller_node` 限幅后向底盘发布 `/cmd_vel`。

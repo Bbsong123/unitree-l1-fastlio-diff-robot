@@ -53,32 +53,6 @@ class PathLine:
                 return [left.x + ratio * dx, left.y + ratio * dy, math.atan2(dy, dx)]
         return []
 
-    def project(self, x, y):
-        """x、y 为底盘中心在路径帧中的浮点坐标，单位米，来自当前外推车位。
-
-        返回距车最近的折线点的累计弧长（浮点数，米），从首点沿 poses 顺序计量。
-        距离相同取最前面的线段，空路径或零长路径返回 0.0，不修改路径。
-        """
-        best_distance_sq = math.inf
-        best_s = 0.0
-        poses = self.original_path.poses
-        for i, (left_pose, right_pose) in enumerate(zip(poses, poses[1:]), 1):
-            start_s, end_s = self.sections[i - 1], self.sections[i]
-            if start_s == end_s:
-                continue
-            left = left_pose.pose.position
-            right = right_pose.pose.position
-            dx, dy = right.x - left.x, right.y - left.y
-            offset_x, offset_y = x - left.x, y - left.y
-            # 先投影到直线，再把比例截到线段内部。
-            ratio = (offset_x * dx + offset_y * dy) / (dx * dx + dy * dy)
-            ratio = min(max(ratio, 0.0), 1.0)
-            distance_sq = (offset_x - ratio * dx)**2 + (offset_y - ratio * dy)**2
-            if distance_sq < best_distance_sq:
-                best_distance_sq = distance_sq
-                best_s = start_s + ratio * (end_s - start_s)
-        return best_s
-
 
 class Tracker:
     def __init__(self):
@@ -92,16 +66,17 @@ class Tracker:
         self.max_age = float(rospy.get_param('~max_age_s', 0.5))
         self.odom_max_age = float(rospy.get_param('~odom_max_age_s', 0.15))
         rate = float(rospy.get_param('~control_rate_hz', 20))
-        self.reference_speed = float(rospy.get_param('~reference_speed_mps', 0.2))
         horizon_steps = int(rospy.get_param('~horizon_steps', 10))
         # 预测与末端转发共用限值，单独启动跟踪器时使用仓库默认值。
         max_linear = float(rospy.get_param('base_controller_node/max_linear_speed', 1.0))
         max_angular = float(rospy.get_param('base_controller_node/max_angular_speed', 0.8))
         if not all(math.isfinite(v) and v > 0 for v in (
                 self.tolerance, self.max_age, self.odom_max_age, rate,
-                self.reference_speed, horizon_steps, max_linear, max_angular)):
+                horizon_steps, max_linear, max_angular)):
             raise ValueError('无效的路径跟踪参数')
-        self.mpc = MPCController(1.0 / rate, horizon_steps, max_linear, max_angular)
+        # 定时器周期（秒）取控制频率的倒数，当前也作为 MPC 的预测步长。
+        self.control_period_s = 1.0 / rate
+        self.mpc = MPCController(self.control_period_s, horizon_steps, max_linear, max_angular)
         self.buffer = tf2_ros.Buffer()
         self.listener = tf2_ros.TransformListener(self.buffer)
         self.odom_samples = deque(maxlen=128)
@@ -115,7 +90,7 @@ class Tracker:
         odom_topic = rospy.get_param('~odom_topic', '/odom')
         if odom_topic:
             self.odom_sub = rospy.Subscriber(odom_topic, Odometry, self.on_odometry, queue_size=10)
-        self.timer = rospy.Timer(rospy.Duration(1.0 / rate), self.control_tick)
+        self.timer = rospy.Timer(rospy.Duration(self.control_period_s), self.control_tick)
 
     def stop(self):
         """无参数。首次调用标记关闭、清空路径并发布零 Twist，返回 None。"""
@@ -167,8 +142,9 @@ class Tracker:
     def control_tick(self, event):
         """event 为 rospy.Timer 传入的 TimerEvent，输入时效按当前 ROS 时间计算。
 
-        有效轮速的底盘前向速度（m/s）用于更新沿路径的弧长（米）。用路径系位姿和
-        参考求解 MPC，将首步速度旋到底盘系并发布 Twist，单位 m/s、m/s、rad/s。
+        每个有效控制周期按 0.35 m/s 更新当前弧长（米），未来第 1 至 N 拍按
+        同一速度和 MPC 步长采样，路径系参考依次为 [x 米, y 米, yaw 弧度]。
+        MPC 首步平移旋到底盘系，发布 Twist（X 前、Y 左，m/s），角速度固定为 0 rad/s。
         输入缺失、过期、跟踪结束或求解失败时发布零 Twist。返回 None。
         """
         if self.closed:
@@ -180,7 +156,7 @@ class Tracker:
         if not self.odom_samples:
             self.pub.publish(Twist())
             return
-        stamp, vx, _, _ = self.odom_samples[-1]
+        stamp = self.odom_samples[-1][0]
         if abs((rospy.Time.now() - stamp).to_sec()) > self.odom_max_age:
             self.pub.publish(Twist())
             return
@@ -193,8 +169,9 @@ class Tracker:
             self.pub.publish(Twist())
             return
 
-        dt = self.mpc.dt_s
-        s = min(line.line_length, max(0, self.progress_s + dt * vx))
+        speed_mps = 0.35
+        # 实验进度独立于轮速，静止时也前移；新路径到达后从零重新累计。
+        s = min(line.line_length, max(0, self.progress_s + self.control_period_s * speed_mps))
         self.progress_s = s
         now_position = tf.transform.translation
         q = tf.transform.rotation
@@ -210,20 +187,18 @@ class Tracker:
             return
         ref = []
 
-        for k in range(self.mpc.horizon_steps):
-            if vx == 0:
-                x_ref, y_ref, yaw_ref = line.GetSample(s + k * dt * 0.25)
-            else:
-                x_ref, y_ref, yaw_ref = line.GetSample(s + k * dt * vx)
-            ref.append([x_ref, y_ref, yaw_ref])
-        u_k  = self.mpc.solve(initial_pose, ref)
+        # 第 k 拍按 MPC 预测步长外推，不将预测距离累加到当前进度。
+        for k in range(1, self.mpc.horizon_steps + 1):
+            ref.append(line.GetSample(s + k * self.mpc.dt_s * speed_mps))
+        u_k = self.mpc.solve(initial_pose, ref)
         command = Twist()
         if u_k is not None:
-            vx_world, vy_world, wz = u_k
+            vx_world, vy_world, _ = u_k
             c, sn = math.cos(now_yaw), math.sin(now_yaw)
             command.linear.x = c * vx_world + sn * vy_world
             command.linear.y = -sn * vx_world + c * vy_world
-            command.angular.z = wz
+            # 直线对照实验只屏蔽输出角速度，平移仍按真实 TF 航向旋转。
+            command.angular.z = 0.0
         self.pub.publish(command)
 
 
