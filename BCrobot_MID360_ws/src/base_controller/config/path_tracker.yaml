@@ -4,7 +4,7 @@ control_rate_hz: 20.0    # 路径控制周期频率（Hz）。
 # 向 C++ 转发节点发布 geometry_msgs/Twist，底盘 X 前、Y 左，平移 m/s、旋转 rad/s。
 command_topic: /target_cmd_vel
 goal_tolerance: 0.03   # 到路径终点的平面距离不超过此值时发零，米。
-horizon_steps: 10      # MPC 预测步数，步长等于控制周期。
+horizon_steps: 10      # 1.5 秒预测窗口内的步数，默认步长 0.15 秒。
 max_age_s: 0.5        # 路径时戳及动态 TF 相对当前 ROS 时间的最大偏差，秒。
 odom_topic: /odom     # 保留 WHEELTEC 轮速有效性和时效检查，轮速不参与参考采样。
 odom_max_age_s: 0.15  # 轮速时戳与当前 ROS 时间的最大偏差（秒），超出时本轮发零。

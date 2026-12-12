@@ -15,8 +15,9 @@ class MPCController:
         self.max_angular_speed_radps = max_angular_speed_radps
         self.A = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
         self.B = np.array([[self.dt_s, 0, 0], [0, self.dt_s, 0], [0, 0, self.dt_s]])
-        self.Q = np.diag([1, 1, 1])  # 状态惩罚矩阵
-        self.R = np.diag([1, 1, 1])  # 控制惩罚矩阵
+        # 试车初值：提高路径帧 X、Y 位置跟踪权重，减弱小幅航向变化引起的转向。
+        self.Q = np.diag([4.0, 4.0, 0.4])  # 状态误差顺序：x、y（m）、yaw（rad）
+        self.R = np.diag([1.0, 1.0, 1.0])  # 控制量顺序：vx、vy（m/s）、wz（rad/s）
 
     def solve(self, initial_pose, reference_poses):
         """initial_pose 为 (x, y, yaw)，reference_poses 为 N 个同顺序的参考三元组。

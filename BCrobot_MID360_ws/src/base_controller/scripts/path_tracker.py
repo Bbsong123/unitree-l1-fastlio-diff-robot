@@ -31,16 +31,17 @@ class PathLine:
         self.line_length = self.sections[-1] if self.sections else 0.0
 
     def GetSample(self, s_m):
-        """返回沿线第 s_m 米的 [x, y, yaw]，超出范围时取端点。
+        """s_m 为跟踪器给出的浮点弧长（米），从 Path 首点按 poses 顺序累计。
 
-        拐点取进入该点的方向。空路径返回 []，零长路径的 yaw 为 None。
+        返回路径帧中的浮点列表 [x, y]（米），供位置参考和航向拟合使用。
+        超界取端点，零长取首点，空路径返回 []。不修改路径。
         """
         poses = self.original_path.poses
         if not poses:
             return []
         if self.line_length == 0.0:
             point = poses[0].pose.position
-            return [point.x, point.y, None]
+            return [point.x, point.y]
 
         s_m = min(max(s_m, 0.0), self.line_length)
         for i in range(1, len(self.sections)):
@@ -50,15 +51,46 @@ class PathLine:
                 right = poses[i].pose.position
                 dx, dy = right.x - left.x, right.y - left.y
                 ratio = (s_m - start_s) / (end_s - start_s)
-                return [left.x + ratio * dx, left.y + ratio * dy, math.atan2(dy, dx)]
+                return [left.x + ratio * dx, left.y + ratio * dy]
         return []
+
+    def GetYaw(self, s_array):
+        """用路径窗口内的坐标对弧长做一阶最小二乘拟合。
+
+        s_array 是跟踪器给出的递增浮点弧长序列（米），依次为当前进度和未来各拍。
+        返回各拍共用的路径帧航向 float（弧度，+X 起逆时针为正，范围 [-π, π]）。
+        空路径、有效跨度不足 5 cm 或方向抵消时返回 None，由跟踪器保持当前航向。
+        不修改输入或路径。
+        """
+        if len(s_array) < 2 or not self.original_path.poses:
+            return None
+        # 位置参考可在终点重复，拟合只计一次终点，并使用截断后的真实弧长。
+        distances = []
+        for s_m in s_array:
+            s_m = min(self.line_length, max(0.0, s_m))
+            if not distances or s_m > distances[-1]:
+                distances.append(s_m)
+        if distances[-1] - distances[0] < 0.05:
+            return None
+
+        # x(s)、y(s) 的斜率分母相同，求方向只需两个中心化的分子。
+        mean_s = sum(distances) / len(distances)
+        dx = dy = 0.0
+        for s_m in distances:
+            x, y = self.GetSample(s_m)
+            dx += (s_m - mean_s) * x
+            dy += (s_m - mean_s) * y
+        if math.hypot(dx, dy) < 1e-8:
+            return None
+        return math.atan2(dy, dx)
 
 
 class Tracker:
     def __init__(self):
         """无显式参数，按定时器周期跟踪 Path。
 
-        读取参数并创建 MPC、TF 监听、订阅和速度发布者。
+        从 ROS 参数读取控制频率（Hz）、预测步数、速度限值（m/s、rad/s）等，
+        创建固定 1.5 秒预测窗口的 MPC、TF 监听、订阅和速度发布者。
         可订阅底盘轮速并缓存短时历史。返回 None，控制参数不合法时抛出 ValueError。
         """
         self.base = rospy.get_param('/bcrobot_mount/frames/base', 'base_footprint')
@@ -74,9 +106,11 @@ class Tracker:
                 self.tolerance, self.max_age, self.odom_max_age, rate,
                 horizon_steps, max_linear, max_angular)):
             raise ValueError('无效的路径跟踪参数')
-        # 定时器周期（秒）取控制频率的倒数，当前也作为 MPC 的预测步长。
+        # 控制周期决定重新求解的频率，模型步长由预测总时长和步数决定。
         self.control_period_s = 1.0 / rate
-        self.mpc = MPCController(self.control_period_s, horizon_steps, max_linear, max_angular)
+        prediction_time_s = 1.5
+        self.mpc = MPCController(prediction_time_s / horizon_steps, horizon_steps,
+                                 max_linear, max_angular)
         self.buffer = tf2_ros.Buffer()
         self.listener = tf2_ros.TransformListener(self.buffer)
         self.odom_samples = deque(maxlen=128)
@@ -144,7 +178,8 @@ class Tracker:
 
         每个有效控制周期按 0.35 m/s 更新当前弧长（米），未来第 1 至 N 拍按
         同一速度和 MPC 步长采样，路径系参考依次为 [x 米, y 米, yaw 弧度]。
-        MPC 首步平移旋到底盘系，发布 Twist（X 前、Y 左，m/s），角速度固定为 0 rad/s。
+        各拍共用窗口拟合航向。发布 MPC 首步 Twist，平移旋到底盘系（X 前、Y 左，
+        m/s），角速度绕 +Z 逆时针为正（rad/s）。
         输入缺失、过期、跟踪结束或求解失败时发布零 Twist。返回 None。
         """
         if self.closed:
@@ -178,30 +213,29 @@ class Tracker:
         now_yaw = math.atan2(
             2.0 * (q.w * q.z + q.x * q.y),
             1.0 - 2.0 * (q.y * q.y + q.z * q.z),
-            )
+        )
         initial_pose = (now_position.x, now_position.y, now_yaw)
-        goal_x, goal_y, _ = line.GetSample(line.line_length)
+        goal_x, goal_y = line.GetSample(line.line_length)
         dd = math.hypot(goal_x - now_position.x, goal_y - now_position.y)
         if dd <= self.tolerance or s >= line.line_length:
             self.pub.publish(Twist())
             return
-        ref = []
-
-        # 第 k 拍按 MPC 预测步长外推，不将预测距离累加到当前进度。
-        for k in range(1, self.mpc.horizon_steps + 1):
-            ref.append(line.GetSample(s + k * self.mpc.dt_s * speed_mps))
+        # 第 0 拍仅参与方向拟合，MPC 的 N 个位置参考从第 1 拍开始。
+        ds = speed_mps * self.mpc.dt_s
+        s_array = [s + k * ds for k in range(self.mpc.horizon_steps + 1)]
+        yaw_ref = line.GetYaw(s_array)
+        if yaw_ref is None:
+            yaw_ref = now_yaw
+        ref = [[*line.GetSample(s_m), yaw_ref] for s_m in s_array[1:]]
         u_k = self.mpc.solve(initial_pose, ref)
         command = Twist()
         if u_k is not None:
-            vx_world, vy_world, _ = u_k
+            vx_world, vy_world, wz = u_k
             c, sn = math.cos(now_yaw), math.sin(now_yaw)
             command.linear.x = c * vx_world + sn * vy_world
             command.linear.y = -sn * vx_world + c * vy_world
-            # 直线对照实验只屏蔽输出角速度，平移仍按真实 TF 航向旋转。
-            command.angular.z = 0.0
+            command.angular.z = wz
         self.pub.publish(command)
-
-
 
 
 if __name__ == '__main__':
